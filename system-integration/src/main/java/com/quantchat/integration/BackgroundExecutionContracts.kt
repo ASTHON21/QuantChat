@@ -52,11 +52,23 @@ data class MaintenanceReport(
     val summary: String = "Scheduled (24h periodic)"
 )
 
+data class LocalApiServiceSnapshot(
+    val isRunning: Boolean = false,
+    val foregroundActive: Boolean = false,
+    val endpointUrl: String = "",
+    val modelName: String = "",
+    val lanAccessEnabled: Boolean = false,
+    val idleTimeoutMinutes: Int = 15,
+    val phaseLabel: String = "Stopped",
+    val lastLaunchOutcome: ForegroundLaunchOutcome? = null
+)
+
 data class BackgroundServicesStatus(
     val notificationsPermissionGranted: Boolean = true,
     val appInForeground: Boolean = true,
     val downloadService: DownloadServiceSnapshot = DownloadServiceSnapshot(),
     val inferenceService: InferenceServiceSnapshot = InferenceServiceSnapshot(),
+    val localApiService: LocalApiServiceSnapshot = LocalApiServiceSnapshot(),
     val lastMaintenanceReport: MaintenanceReport? = null,
     val maintenanceStateLabel: String = "Scheduled (24h periodic)",
     val nextScheduledMaintenanceNote: String = "Periodic cleanup & update check via WorkManager (never used for streaming tokens)"
@@ -67,6 +79,7 @@ interface BackgroundExecutionHost {
     fun onPauseDownloadFromNotification()
     fun onCancelDownloadFromNotification()
     fun onStopInferenceFromNotification()
+    fun onStopLocalApiFromNotification() {}
     suspend fun runMaintenanceSweep(checkUpdatesOnline: Boolean): MaintenanceReport
     fun createLaunchMainIntent(openModelsTab: Boolean = false): Intent
 }
@@ -106,6 +119,10 @@ object BackgroundTaskRegistry {
 
     fun updateInferenceService(snapshot: InferenceServiceSnapshot) {
         _status.update { it.copy(inferenceService = snapshot) }
+    }
+
+    fun updateLocalApiService(snapshot: LocalApiServiceSnapshot) {
+        _status.update { it.copy(localApiService = snapshot) }
     }
 
     fun updateMaintenance(report: MaintenanceReport?, stateLabel: String) {

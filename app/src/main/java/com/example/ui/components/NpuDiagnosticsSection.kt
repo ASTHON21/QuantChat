@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
@@ -19,14 +20,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import com.example.ui.theme.QuantEmerald
-import com.example.ui.theme.QuantOnSurfaceVariant
-import com.example.ui.theme.QuantOutline
-import com.example.ui.theme.QuantRose
-import com.example.ui.theme.QuantSurfaceContainer
-import com.example.ui.theme.QuantSurfaceHigh
-import com.example.ui.theme.QuantSurfaceLowest
 import com.example.ui.theme.QuantTextStyles
+import com.example.ui.theme.QuantTheme
 import com.quantchat.engine.core.NpuCompatibilityReport
 import com.quantchat.engine.core.NpuProbeResult
 import com.quantchat.engine.core.NpuProbeStatus
@@ -39,13 +34,17 @@ fun NpuDiagnosticsSection(
     onRunNpuProbe: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val colors = MaterialTheme.colorScheme
+    val semantic = QuantTheme.colors
+
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(4.dp))
-            .background(QuantSurfaceContainer)
-            .padding(horizontal = 9.dp, vertical = 7.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(colors.surfaceContainer)
+            .border(1.dp, colors.outlineVariant.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -54,25 +53,25 @@ fun NpuDiagnosticsSection(
         ) {
             Text(
                 text = "NPU · HEXAGON & VENDOR ACCEL",
-                style = QuantTextStyles.LabelSm,
-                color = if (npuCapabilities?.isVendorRuntimeReady == true) QuantEmerald else QuantOnSurfaceVariant,
+                style = QuantTextStyles.LabelSm.copy(fontWeight = FontWeight.SemiBold),
+                color = if (npuCapabilities?.isVendorRuntimeReady == true) semantic.emerald else colors.onSurfaceVariant,
                 modifier = Modifier.weight(1f)
             )
             Box(
                 modifier = Modifier
                     .minimumInteractiveComponentSize()
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(QuantSurfaceLowest)
-                    .border(0.8.dp, QuantEmerald.copy(alpha = 0.4f), RoundedCornerShape(4.dp))
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(semantic.emeraldContainer.copy(alpha = 0.45f))
+                    .border(0.8.dp, semantic.emerald.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
                     .clickable(onClick = onRunNpuProbe)
-                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                    .padding(horizontal = 10.dp, vertical = 5.dp)
                     .testTag("run_npu_probe_button"),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
                     text = "Run NPU Probe",
                     style = QuantTextStyles.LabelSm.copy(fontWeight = FontWeight.SemiBold),
-                    color = QuantEmerald
+                    color = semantic.emerald
                 )
             }
         }
@@ -112,9 +111,9 @@ fun NpuDiagnosticsSection(
             }
 
             val noteColor = when (npuCapabilities.status) {
-                NpuProbeStatus.RUNTIME_READY -> QuantEmerald
-                NpuProbeStatus.PROBE_FAILED -> QuantRose
-                else -> QuantOutline
+                NpuProbeStatus.RUNTIME_READY -> semantic.emerald
+                NpuProbeStatus.PROBE_FAILED -> semantic.rose
+                else -> colors.onSurfaceVariant
             }
             if (!npuCapabilities.reason.isNullOrBlank()) {
                 Text(
@@ -131,11 +130,11 @@ fun NpuDiagnosticsSection(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 2.dp)
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(QuantSurfaceLowest)
-                    .border(0.8.dp, QuantSurfaceHigh, RoundedCornerShape(4.dp))
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                    .padding(top = 3.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colors.surfaceContainerHigh)
+                    .border(0.8.dp, colors.outlineVariant.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 Row(
@@ -146,19 +145,19 @@ fun NpuDiagnosticsSection(
                     Text(
                         text = "NPU GATE · ${compatibilityReport.verdictCode.label.uppercase()}",
                         style = QuantTextStyles.LabelSm.copy(fontWeight = FontWeight.SemiBold),
-                        color = if (compatibilityReport.compatibleWithNpu) QuantEmerald else QuantOnSurfaceVariant
+                        color = if (compatibilityReport.compatibleWithNpu) semantic.emerald else colors.onSurfaceVariant
                     )
                     Text(
                         text = "→ ${compatibilityReport.routedFallbackTarget}",
                         style = QuantTextStyles.DataTabular,
-                        color = QuantEmerald
+                        color = semantic.emerald
                     )
                 }
                 val gateReason = compatibilityReport.blockingReason ?: compatibilityReport.operatorRequirementsSummary
                 Text(
                     text = gateReason,
                     style = QuantTextStyles.LabelSm,
-                    color = QuantOutline
+                    color = colors.onSurfaceVariant
                 )
             }
         }
@@ -167,11 +166,12 @@ fun NpuDiagnosticsSection(
 
 @Composable
 private fun NpuDiagRow(label: String, value: String) {
+    val colors = MaterialTheme.colorScheme
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Text(text = label, style = QuantTextStyles.LabelSm, color = QuantOutline)
-        Text(text = value, style = QuantTextStyles.LabelSm, color = QuantOnSurfaceVariant)
+        Text(text = label, style = QuantTextStyles.LabelSm, color = colors.onSurfaceVariant)
+        Text(text = value, style = QuantTextStyles.LabelSm, color = colors.onSurface)
     }
 }

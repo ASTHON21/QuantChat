@@ -45,6 +45,12 @@ data class ChatMessage(
 
 // --- On-Device llama.cpp Inference Settings & Runtime State ---
 
+enum class AppThemeMode(val label: String) {
+    SYSTEM("System"),
+    DARK("Dark"),
+    LIGHT("Light")
+}
+
 data class InferenceSettings(
     val systemPrompt: String = DEFAULT_SYSTEM_PROMPT,
     val threads: Int = 4,
@@ -59,8 +65,28 @@ data class InferenceSettings(
     val calibratedDeviceSignature: String? = null,
     val acceleratorPreference: AcceleratorPreference = AcceleratorPreference.AUTO,
     val autoGpuLayerOffload: Boolean = true,
-    val manualGpuLayers: Int = 0
+    val manualGpuLayers: Int = 0,
+    val localServerPort: Int = 8080,
+    val localServerLanEnabled: Boolean = false,
+    val localServerRequireTokenOnLoopback: Boolean = false,
+    val localServerBearerToken: String = "",
+    val localServerIdleTimeoutMinutes: Int = 15,
+    val themeMode: AppThemeMode = AppThemeMode.SYSTEM
 ) {
+    fun toLocalServerConfig(advertisedLanIp: String? = null): com.quantchat.server.LocalServerConfig =
+        com.quantchat.server.LocalServerConfig(
+            hostMode = if (localServerLanEnabled) {
+                com.quantchat.server.LocalServerHostMode.LAN_OPT_IN
+            } else {
+                com.quantchat.server.LocalServerHostMode.LOOPBACK_ONLY
+            },
+            port = localServerPort.coerceIn(1024, 65535),
+            requireTokenOnLoopback = localServerRequireTokenOnLoopback,
+            bearerToken = localServerBearerToken,
+            idleTimeoutMinutes = localServerIdleTimeoutMinutes.coerceAtLeast(0),
+            advertisedLanIp = advertisedLanIp
+        )
+
     companion object {
         const val DEFAULT_SYSTEM_PROMPT =
             "You are a concise, accurate offline assistant running locally on-device. Give direct, well-structured answers in the user's language."

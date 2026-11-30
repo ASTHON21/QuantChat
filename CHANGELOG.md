@@ -1,5 +1,43 @@
 # Changelog
 
+## v1.15.0 (Build 16) - 2026-11-28
+
+### Phase 4: Local OpenAI-Compatible HTTP API Platform
+- **Full OpenAI & Runtime Route Matrix (`local-server` / `engine-core` / `resource-manager`)**: Upgraded `LocalOpenAiRouter` and `LocalHttpServer` to default `127.0.0.1:8080/v1`, implementing `GET /health`, `GET /v1/models`, `GET /v1/runtime`, `GET /v1/runtime/status`, `POST /v1/runtime/unload` (idle-only `200`, active-task `503 engine_busy`), `GET /v1/capabilities`, `POST /v1/chat/completions`, raw-prompt `POST /v1/completions`, and single/batch `POST /v1/embeddings`.
+- **Real TCP Chunked SSE & Client Disconnect Cancellation (`local-server` / `engine-llamacpp` / `engine-vulkan`)**: Streamed real `Transfer-Encoding: chunked` SSE delta payloads with `temperature`, `top_p`, `max_tokens`, `stop` sequences, and socket disconnect monitors calling `backend.cancel()`.
+- **Security Hardening, Opt-In LAN & Watchdog (`local-server` / `app`)**: Kept strict `127.0.0.1` default, added opt-in `0.0.0.0` LAN mode with Wi-Fi preflight & mandatory confirmation, constant-time `MessageDigest.isEqual` Bearer API Token auth & live rotation, sanitized `AccessLogEntry` ring buffer, `network_security_config.xml` (denying cleartext except `127.0.0.1`/`localhost`), DataStore config persistence, and configurable idle auto-stop watchdog.
+- **Background Keep-Alive & Settings API Console (`system-integration` / `app`)**: Added `LocalApiForegroundService` (`specialUse` FGS) with Stop notification action, plus upgraded `LocalHttpServerCard` with editable port, LAN security badge & confirmation warning, Bearer token reveal/copy/rotate, idle timeout chips (`5m`/`15m`/`30m`/`Off`), copyable `curl` quick-test snippet, 7-route gate telemetry, and collapsible Access Logs drawer.
+
+## v1.14.0 (Build 15) - 2026-11-27
+
+### Phase 3.4: Native API Self-Check Lab, End-to-End Integration & Release Polish
+- **Interactive Native API Self-Check & KV Lab (`app` / `resource-manager`)**: Extracted `NativeApiDiagnosticsCard` into a compact terminal diagnostic lab inside Inference Settings featuring editable probe input, `Tokenize -> Detokenize` token IDs & decoded previews, dedicated Embedding dimension + first-6-element vector slice previews, live `Check Ctx` token breakdown, KV Cache hit/rebuild status telemetry, and a collapsible GGUF Metadata Inspector backed by `OrchestratorSnapshot.activeModelHeader`.
+- **End-to-End Pipeline Integration & Cleanup (`session-manager` / `app`)**: Removed redundant legacy bare `.meta` fallback trust in `SessionCacheManager` (retaining automatic stale-cache deletion), verified full pipeline transitions (`loadModel -> GGUF role -> RuntimeCapabilities -> streaming & cancellation -> KV hit & config-change invalidation -> 127.0.0.1 OpenAI HTTP server`), and updated release documentation to `v1.14.0`.
+
+## v1.13.0 (Build 14) - 2026-11-27
+
+### Phase 3.3: Native API Alignment (CPU-First) & Local HTTP Server Control
+- **Tokenizer & Context Breakdown APIs (`engine-core` / `resource-manager` / `app`)**: Added `TokenizeRoundTripResult` and `ContextTokenBreakdown` contracts wired through `RuntimeOrchestrator`, `QuantRuntimeHost`, and `QuantTerminalViewModel`, plus empty-array `detokenize` guards in both CPU and Vulkan backends.
+- **Embedding Alignment & Vulkan Honest Reporting (`engine-llamacpp` / `engine-vulkan` / `resource-manager`)**: Gated `generateEmbedding()` strictly on `RuntimeCapabilities.embeddings`, returning `EmbeddingResult` (vector, dimensions, L2 norm, elapsedMs) and throwing `EngineError.UnsupportedCapability` on incompatible roles, Vulkan backend, or empty native vectors; tracked real KV token counts in Vulkan JNI (`nativeSaveSessionTokens`) and synced `activeSessionId` in Vulkan `saveSession`/`loadSession`.
+- **Calibrated Benchmark Contract & Cancellation (`engine-core` / `engine-llamacpp` / `engine-vulkan` / `resource-manager`)**: Fixed false `isNativeBench` flags across CPU & Vulkan (`BenchmarkMeasurementMode.SEGMENTED_INFERENCE`), enforced `runtimeCapabilities.benchmarking` and Thermal Guard gates, and added mid-run `cancelBenchmark()` isolating `EngineError.Cancelled` from triggering GPU→CPU failover.
+- **Local OpenAI HTTP Server Control & Gating (`local-server` / `app`)**: Bound `LocalHttpServer` strictly to `127.0.0.1:11435` with atomic request counting, exposed `startLocalHttpServer` / `stopLocalHttpServer` / `toggleLocalHttpServer`, added `GET /v1/capabilities` & capability-enriched `GET /v1/models`, serialized execution with `503 engine_busy` foreground concurrency protection, and added `LocalHttpServerCard` + Native Tokenizer/Embedding smoke test probes inside Inference Settings.
+
+## v1.12.0 (Build 13) - 2026-11-27
+
+### Phase 3.2: KV Cache Manifest Persistence, Context Management & Cancellation Hardening
+- **Structured KV Cache Manifests & Auto-Invalidation (`session-manager`)**: Replaced bare hex `.meta` files with structured JSON `.manifest.json` sidecars capturing `modelId`, `modelVersion`, verified SHA-256 prefix & file size, `ggufVersion`, `architecture`, `tokenizerModel`, `vocabSize`, `chatTemplateSha256`, `n_ctx`, `n_batch`, KV format (`F16`), `backendType`, `systemPromptSha256`, `cachedTokens`, and `turnCount`. Any mismatch or legacy format automatically deletes the stale `.llama_session` + metadata files and emits a `SessionInvalidationEvent` rebuild notice.
+- **Dynamic Context Budgeting & Overflow Guard (`session-manager` / `app`)**: Removed the hardcoded 12-turn truncation ceiling so short multi-turn conversations use the full `n_ctx` budget, added fast binary-search history trimming for long conversations, enforced `EngineError.ContextOverflow` before native prefill when prompts exceed `n_ctx`, and synced thread KV cache clearing with Clear Messages and a dedicated Reset KV Cache action.
+- **Non-Corrupting Cancellation Hardening (`engine-llamacpp` / `engine-vulkan` / `engine-core` / `resource-manager`)**: Guarded `generate()` against pre-lock `cancel()` in both CPU and Vulkan backends, added `stop_requested` checkpoints + partial KV cleanup inside the Vulkan JNI prefill chunk loop, isolated `EngineError.Cancelled` and `EngineError.ContextOverflow` from triggering GPU→CPU failover, and prevented `RuntimeOrchestrator.streamChat()` from overwriting healthy KV snapshots when `wasStopped == true`.
+- **Chat KV Telemetry & Rebuild Banner (`app`)**: Added trimmed-turn telemetry (`-NT`), a `reset_kv_cache_button` in the top bar, and a dismissible `kv_cache_invalidation_banner` inside `ChatDetailScreen`.
+
+## v1.11.0 (Build 12) - 2026-11-26
+
+### Phase 3.1: Unified `RuntimeCapabilities` Contract & GGUF Model Role Classification
+- **Canonical Runtime Capability Contract (`engine-core`)**: Added `RuntimeCapabilities` (`chat`, `streaming`, `sessionPersistence`, `tokenization`, `embeddings`, `benchmarking`, `localHttpServer`, `gpuOffload`, `npuOffload`) and `ModelCapabilityRole` (`GENERATIVE_CHAT`, `DEDICATED_EMBEDDING`, `UNKNOWN`), exposing live engine-reported capabilities on `InferenceBackend`, `LlamaCppBackend`, `VulkanLlamaBackend`, `NpuInferenceBackend`, and `ResilientFailoverBackend`.
+- **Buffered GGUF Metadata & Role Classifier (`model-manager`)**: Upgraded `GgufHeaderParser` to buffered 64 KiB binary scanning capturing `general.type`, `general.file_type`, `pooling_type`, `tokenizer.ggml.pre`, `vocabSize`, `bosTokenId`/`eosTokenId`, and `tokenizer.chat_template` presence + SHA-256 without filename guessing; added `ModelRoleClassifier` separating dedicated embedding/encoder GGUFs from generative chat models.
+- **Orchestrator Routing & Capability Gating (`resource-manager` / `app`)**: Synced `LocalHttpServer` running state and engine `RuntimeCapabilities` into `OrchestratorSnapshot`, routed `DEDICATED_EMBEDDING` models to CPU runtime with `enableEmbedding = true`, and guarded `streamChat` / `QuantRuntimeHost.sendChatMessage` against non-chat models.
+- **Capability & Role Diagnostics UI (`app`)**: Added the `RUNTIME CAPABILITIES (ENGINE)` section in `UnifiedCapabilitiesCard`, GGUF role badges and enriched metadata strips in `ModelsScreen`, and capability gate banners/disabled chat input in `ChatDetailScreen`.
+
 ## v1.10.0 (Build 11) - 2026-11-26
 
 ### Phase 2.4: `ParcelFileDescriptor + mmap` File Lifecycle Governance

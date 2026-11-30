@@ -10,31 +10,28 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import com.example.ui.theme.QuantEmerald
-import com.example.ui.theme.QuantOnSurface
-import com.example.ui.theme.QuantOnSurfaceVariant
-import com.example.ui.theme.QuantOutline
-import com.example.ui.theme.QuantRose
-import com.example.ui.theme.QuantRoseContainer
-import com.example.ui.theme.QuantSurfaceContainer
-import com.example.ui.theme.QuantSurfaceHigh
-import com.example.ui.theme.QuantSurfaceLowest
 import com.example.ui.theme.QuantTextStyles
+import com.example.ui.theme.QuantTheme
 import com.quantchat.engine.core.AcceleratorBackendType
 import com.quantchat.engine.core.AcceleratorPreference
 import com.quantchat.engine.core.BackendRuntimeStatus
 import com.quantchat.engine.core.DeviceCapabilities
 import com.quantchat.engine.core.DeviceCapabilitiesPolicy
 import com.quantchat.engine.core.MmapLifecycleSnapshot
+import com.quantchat.engine.core.ModelCapabilityRole
+import com.quantchat.engine.core.RuntimeCapabilities
 import java.util.Locale
 
 @Composable
@@ -44,8 +41,13 @@ fun UnifiedCapabilitiesCard(
     acceleratorPreference: AcceleratorPreference,
     onRefreshCapabilities: () -> Unit,
     mmapLifecycle: MmapLifecycleSnapshot? = null,
+    runtimeCapabilities: RuntimeCapabilities = RuntimeCapabilities.UNLOADED_DEFAULT,
+    activeModelRole: ModelCapabilityRole = ModelCapabilityRole.UNKNOWN,
     modifier: Modifier = Modifier
 ) {
+    val colors = MaterialTheme.colorScheme
+    val semantic = QuantTheme.colors
+
     val thermalLabel = deviceCapabilities?.let { thermalStatusLabel(it.thermalStatus) } ?: "Unknown"
     val isThermallyThrottled = deviceCapabilities?.isThermallyThrottled == true
     val gateResult = deviceCapabilities?.let {
@@ -55,12 +57,12 @@ fun UnifiedCapabilitiesCard(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(4.dp))
-            .background(QuantSurfaceContainer)
-            .border(0.8.dp, QuantSurfaceHigh, RoundedCornerShape(4.dp))
-            .padding(horizontal = 9.dp, vertical = 7.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(colors.surfaceContainerLow)
+            .border(1.dp, colors.outlineVariant.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp)
             .testTag("unified_device_capabilities_card"),
-        verticalArrangement = Arrangement.spacedBy(4.dp)
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -70,30 +72,30 @@ fun UnifiedCapabilitiesCard(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "UNIFIED DEVICE CAPABILITIES",
-                    style = QuantTextStyles.LabelSm,
-                    color = QuantEmerald
+                    style = QuantTextStyles.LabelSm.copy(fontWeight = FontWeight.SemiBold),
+                    color = semantic.emerald
                 )
                 Text(
                     text = "HardwareManager -> Engine Scheduler",
                     style = QuantTextStyles.LabelSm,
-                    color = QuantOutline
+                    color = colors.outline
                 )
             }
             Box(
                 modifier = Modifier
                     .minimumInteractiveComponentSize()
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(QuantSurfaceLowest)
-                    .border(0.8.dp, QuantEmerald.copy(alpha = 0.4f), RoundedCornerShape(4.dp))
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colors.surfaceContainerLowest)
+                    .border(1.dp, semantic.emerald.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
                     .clickable(onClick = onRefreshCapabilities)
-                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
                     .testTag("refresh_device_capabilities_button"),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
                     text = "Refresh",
                     style = QuantTextStyles.LabelSm.copy(fontWeight = FontWeight.SemiBold),
-                    color = QuantEmerald
+                    color = semantic.emerald
                 )
             }
         }
@@ -118,12 +120,12 @@ fun UnifiedCapabilitiesCard(
                 } else {
                     "None (CPU Fallback)"
                 },
-                valueColor = if (deviceCapabilities.hasVulkanGpu) QuantEmerald else QuantOnSurfaceVariant
+                valueColor = if (deviceCapabilities.hasVulkanGpu) semantic.emerald else colors.onSurfaceVariant
             )
             CapRow(
                 label = "npuAvailable",
                 value = if (deviceCapabilities.npuAvailable) "true (Vendor Runtime Ready)" else "false (GGUF -> GPU/CPU)",
-                valueColor = if (deviceCapabilities.npuAvailable) QuantEmerald else QuantOnSurfaceVariant
+                valueColor = if (deviceCapabilities.npuAvailable) semantic.emerald else colors.onSurfaceVariant
             )
             CapRow(
                 label = "availableMemoryBytes",
@@ -132,7 +134,7 @@ fun UnifiedCapabilitiesCard(
             CapRow(
                 label = "thermalStatus",
                 value = "$thermalLabel (${deviceCapabilities.thermalStatus})",
-                valueColor = if (isThermallyThrottled) QuantRose else QuantOnSurfaceVariant
+                valueColor = if (isThermallyThrottled) semantic.rose else colors.onSurfaceVariant
             )
             if (mmapLifecycle != null) {
                 val mmapText = if (mmapLifecycle.totalActiveMappings > 0) {
@@ -143,24 +145,27 @@ fun UnifiedCapabilitiesCard(
                 CapRow(
                     label = "mmapLifecycle",
                     value = mmapText,
-                    valueColor = if (mmapLifecycle.totalActiveMappings > 0) QuantEmerald else QuantOnSurfaceVariant
+                    valueColor = if (mmapLifecycle.totalActiveMappings > 0) semantic.emerald else colors.onSurfaceVariant
                 )
             }
 
-            // Live Scheduling Linkage Banner
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(top = 2.dp)
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(if (isThermallyThrottled) QuantRoseContainer.copy(alpha = 0.45f) else QuantSurfaceLowest)
-                    .border(
-                        0.8.dp,
-                        if (isThermallyThrottled) QuantRose.copy(alpha = 0.45f) else QuantSurfaceHigh,
-                        RoundedCornerShape(4.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(
+                        if (isThermallyThrottled) semantic.roseContainer.copy(alpha = 0.65f)
+                        else colors.surfaceContainerLowest
                     )
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
+                    .border(
+                        1.dp,
+                        if (isThermallyThrottled) semantic.rose.copy(alpha = 0.45f)
+                        else colors.outlineVariant.copy(alpha = 0.5f),
+                        RoundedCornerShape(12.dp)
+                    )
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -177,18 +182,18 @@ fun UnifiedCapabilitiesCard(
                         },
                         style = QuantTextStyles.LabelSm.copy(fontWeight = FontWeight.SemiBold),
                         color = when {
-                            isThermallyThrottled -> QuantRose
-                            gateResult?.gpuEligible == true -> QuantEmerald
-                            else -> QuantOnSurface
+                            isThermallyThrottled -> semantic.rose
+                            gateResult?.gpuEligible == true -> semantic.emerald
+                            else -> colors.onSurface
                         }
                     )
                     Text(
                         text = backendStatus.statusSummary,
                         style = QuantTextStyles.DataTabular,
                         color = if (backendStatus.activeBackend == AcceleratorBackendType.VULKAN_GPU) {
-                            QuantEmerald
+                            semantic.emerald
                         } else {
-                            QuantOnSurfaceVariant
+                            colors.onSurfaceVariant
                         }
                     )
                 }
@@ -205,11 +210,101 @@ fun UnifiedCapabilitiesCard(
                 Text(
                     text = linkDetail,
                     style = QuantTextStyles.LabelSm,
-                    color = if (isThermallyThrottled) QuantRose else QuantOutline
+                    color = if (isThermallyThrottled) semantic.onRoseContainer else colors.onSurfaceVariant
                 )
             }
         } else {
             CapRow(label = "Status", value = "Collecting unified DeviceCapabilities snapshot...")
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 4.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(colors.surfaceContainerLowest)
+                .border(1.dp, colors.outlineVariant.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+                .padding(horizontal = 10.dp, vertical = 8.dp)
+                .testTag("runtime_capabilities_section"),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .semantics(mergeDescendants = true) {}
+                    .testTag("runtime_cap_role"),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "RUNTIME CAPABILITIES (ENGINE)",
+                    style = QuantTextStyles.LabelSm.copy(fontWeight = FontWeight.SemiBold),
+                    color = semantic.emerald
+                )
+                Text(
+                    text = activeModelRole.label,
+                    style = QuantTextStyles.LabelSm.copy(fontWeight = FontWeight.SemiBold),
+                    color = when (activeModelRole) {
+                        ModelCapabilityRole.DEDICATED_EMBEDDING -> semantic.rose
+                        ModelCapabilityRole.GENERATIVE_CHAT -> semantic.emerald
+                        else -> colors.onSurfaceVariant
+                    }
+                )
+            }
+            CapRow(
+                label = "chat",
+                value = runtimeCapabilities.chat.toString(),
+                valueColor = if (runtimeCapabilities.chat) semantic.emerald else colors.onSurfaceVariant,
+                rowModifier = Modifier.testTag("runtime_cap_chat")
+            )
+            CapRow(
+                label = "streaming",
+                value = runtimeCapabilities.streaming.toString(),
+                valueColor = if (runtimeCapabilities.streaming) semantic.emerald else colors.onSurfaceVariant,
+                rowModifier = Modifier.testTag("runtime_cap_streaming")
+            )
+            CapRow(
+                label = "sessionPersistence",
+                value = runtimeCapabilities.sessionPersistence.toString(),
+                valueColor = if (runtimeCapabilities.sessionPersistence) semantic.emerald else colors.onSurfaceVariant,
+                rowModifier = Modifier.testTag("runtime_cap_sessionPersistence")
+            )
+            CapRow(
+                label = "tokenization",
+                value = runtimeCapabilities.tokenization.toString(),
+                valueColor = if (runtimeCapabilities.tokenization) semantic.emerald else colors.onSurfaceVariant,
+                rowModifier = Modifier.testTag("runtime_cap_tokenization")
+            )
+            CapRow(
+                label = "embeddings",
+                value = runtimeCapabilities.embeddings.toString(),
+                valueColor = if (runtimeCapabilities.embeddings) semantic.emerald else colors.onSurfaceVariant,
+                rowModifier = Modifier.testTag("runtime_cap_embeddings")
+            )
+            CapRow(
+                label = "benchmarking",
+                value = runtimeCapabilities.benchmarking.toString(),
+                valueColor = if (runtimeCapabilities.benchmarking) semantic.emerald else colors.onSurfaceVariant,
+                rowModifier = Modifier.testTag("runtime_cap_benchmarking")
+            )
+            CapRow(
+                label = "localHttpServer",
+                value = runtimeCapabilities.localHttpServer.toString(),
+                valueColor = if (runtimeCapabilities.localHttpServer) semantic.emerald else colors.onSurfaceVariant,
+                rowModifier = Modifier.testTag("runtime_cap_localHttpServer")
+            )
+            CapRow(
+                label = "gpuOffload",
+                value = runtimeCapabilities.gpuOffload.toString(),
+                valueColor = if (runtimeCapabilities.gpuOffload) semantic.emerald else colors.onSurfaceVariant,
+                rowModifier = Modifier.testTag("runtime_cap_gpuOffload")
+            )
+            CapRow(
+                label = "npuOffload",
+                value = runtimeCapabilities.npuOffload.toString(),
+                valueColor = if (runtimeCapabilities.npuOffload) semantic.emerald else colors.onSurfaceVariant,
+                rowModifier = Modifier.testTag("runtime_cap_npuOffload")
+            )
         }
     }
 }
@@ -218,17 +313,21 @@ fun UnifiedCapabilitiesCard(
 private fun CapRow(
     label: String,
     value: String,
-    valueColor: androidx.compose.ui.graphics.Color = QuantOnSurfaceVariant
+    valueColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+    rowModifier: Modifier = Modifier
 ) {
+    val colors = MaterialTheme.colorScheme
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = rowModifier
+            .fillMaxWidth()
+            .semantics(mergeDescendants = true) {},
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
             text = label,
             style = QuantTextStyles.LabelSm,
-            color = QuantOutline
+            color = colors.outline
         )
         Text(
             text = value,

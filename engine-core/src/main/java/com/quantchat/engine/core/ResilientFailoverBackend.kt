@@ -81,6 +81,22 @@ class ResilientFailoverBackend(
             )
         }
 
+    override val runtimeCapabilities: RuntimeCapabilities
+        get() {
+            val probeUsable = primaryGpuBackend != null && (_lastProbeResult.value?.isUsableForInference == true)
+            val current = activeBackend
+            val base = current.runtimeCapabilities
+            val isLoaded = current.lifecycleState.value is EngineLifecycleState.Ready
+            return base.copy(
+                gpuOffload = if (isLoaded) {
+                    current === primaryGpuBackend && base.gpuOffload
+                } else {
+                    probeUsable
+                },
+                npuOffload = npuBackend?.capabilities?.supportsNpuOffload == true
+            )
+        }
+
     fun setPreference(newPreference: AcceleratorPreference) {
         preference = newPreference
         val current = _runtimeStatus.value
@@ -157,6 +173,18 @@ class ResilientFailoverBackend(
                     fallbackOccurred = false,
                     fallbackReason = null,
                     statusSummary = "CPU Only (Selected)"
+                )
+            }
+
+            if (model.modelRole == ModelCapabilityRole.DEDICATED_EMBEDDING) {
+                return@withLock loadCpuOnlyLocked(
+                    model = model.copy(gpuLayers = 0, enableEmbedding = true),
+                    requestedPreference = pref,
+                    requestedGpuLayers = 0,
+                    totalLayers = totalLayers,
+                    fallbackOccurred = false,
+                    fallbackReason = null,
+                    statusSummary = "CPU Runtime (Dedicated Embedding)"
                 )
             }
 
@@ -322,6 +350,11 @@ class ResilientFailoverBackend(
         }
         var emittedAnyToken = false
         var generationSucceeded = false
+        _lifecycleState.value = EngineLifecycleState.Generating(
+            modelId = lastLoadedModel?.modelId ?: request.modelId,
+            sessionId = request.sessionId,
+            tokensEmitted = 0
+        )
 
         try {
             initialBackend.generate(effectiveRequest).collect { event ->
@@ -349,15 +382,16 @@ class ResilientFailoverBackend(
                 send(event)
             }
         } catch (e: EngineError.ThermalShutdown) {
-            _lifecycleState.value = activeBackend.lifecycleState.value
+            throw e
+        } catch (e: EngineError.Cancelled) {
+            throw e
+        } catch (e: EngineError.ContextOverflow) {
             throw e
         } catch (e: CancellationException) {
-            _lifecycleState.value = activeBackend.lifecycleState.value
             throw e
         } catch (t: Throwable) {
             val isGpuActive = primaryGpuBackend != null && initialBackend === primaryGpuBackend
             if (!isGpuActive || generationSucceeded) {
-                _lifecycleState.value = activeBackend.lifecycleState.value
                 throw t
             }
 
@@ -391,7 +425,6 @@ class ResilientFailoverBackend(
                     if (loadedModel != null) {
                         runCatching { fallbackCpuBackend.loadModel(loadedModel.copy(gpuLayers = 0)) }
                     }
-                    _lifecycleState.value = fallbackCpuBackend.lifecycleState.value
                     _runtimeStatus.value = BackendRuntimeStatus(
                         activeBackend = AcceleratorBackendType.CPU,
                         requestedPreference = preference,
@@ -410,8 +443,9 @@ class ResilientFailoverBackend(
                     cause = t
                 )
             }
+        } finally {
+            _lifecycleState.value = activeBackend.lifecycleState.value
         }
-        _lifecycleState.value = activeBackend.lifecycleState.value
     }
 
     override suspend fun cancel() {
@@ -448,10 +482,29 @@ class ResilientFailoverBackend(
         decodeTokens: Int
     ): BenchmarkResult {
         val current = activeBackend
+        val capSnapshot = capabilityProvider?.getDeviceCapabilities()
+        if (capSnapshot?.isCriticalThermal == true) {
+            throw EngineError.ThermalShutdown(
+                thermalStatus = capSnapshot.thermalStatus,
+                reason = "Device reached CRITICAL thermal status — benchmark stopped."
+            )
+        }
+        _lifecycleState.value = EngineLifecycleState.Benchmarking(
+            lastLoadedModel?.modelId ?: ModelId("benchmark")
+        )
         return try {
             val res = current.benchmarkWithThreads(threads, prefillTokens, decodeTokens)
             _lifecycleState.value = current.lifecycleState.value
             res
+        } catch (e: EngineError.Cancelled) {
+            _lifecycleState.value = activeBackend.lifecycleState.value
+            throw e
+        } catch (e: EngineError.ThermalShutdown) {
+            _lifecycleState.value = activeBackend.lifecycleState.value
+            throw e
+        } catch (e: EngineError.UnsupportedCapability) {
+            _lifecycleState.value = activeBackend.lifecycleState.value
+            throw e
         } catch (e: CancellationException) {
             _lifecycleState.value = activeBackend.lifecycleState.value
             throw e

@@ -19,10 +19,69 @@ object AppReleaseInfo {
 
     val changelog: List<ReleaseChangelogEntry> = listOf(
         ReleaseChangelogEntry(
+            version = "v1.15.0",
+            buildNumber = 16,
+            date = "2026-11-28",
+            badge = "CURRENT",
+            highlights = listOf(
+                "Phase 4: Upgraded local OpenAI-compatible HTTP API platform (http://127.0.0.1:8080/v1) implementing /health, /v1/models, /v1/runtime, /v1/runtime/status, /v1/runtime/unload, /v1/capabilities, /v1/chat/completions, /v1/completions (raw prompt mode), and batch /v1/embeddings.",
+                "Added true HTTP Transfer-Encoding: chunked SSE streaming (stream: true), full temperature / top_p / max_tokens / stop sequence enforcement, client disconnect -> backend.cancel(), and busy 503 engine_busy / model_not_loaded protection.",
+                "Added hardened loopback default (127.0.0.1) + opt-in LAN remote access (0.0.0.0) with network preflight, constant-time Bearer API Token authentication & live rotation, sanitized Access Log ring buffer, network_security_config.xml cleartext restriction, and idle auto-stop watchdog.",
+                "Added LocalApiForegroundService (specialUse FGS) keeping the local API server alive in the background with Stop notification action, plus upgraded Settings API Console UI with editable port, LAN security confirmation, token management, idle timeout chips, copyable curl quick-test, and 7-route gate telemetry."
+            )
+        ),
+        ReleaseChangelogEntry(
+            version = "v1.14.0",
+            buildNumber = 15,
+            date = "2026-11-27",
+            badge = "RELEASED",
+            highlights = listOf(
+                "Phase 3.4: Added interactive terminal-style Native API Self-Check & KV Lab inside Inference Settings with editable probe input, Tokenize→Detokenize ID/text previews, dedicated embedding vector dimension & slice previews, Context Token Breakdown probes, live KV Cache hit/rebuild status, and a collapsible GGUF Metadata Inspector.",
+                "Exposed activeModelHeader on OrchestratorSnapshot for live GGUF role/architecture/quant/vocab/template inspection without re-parsing files.",
+                "Cleaned up legacy bare .meta KV cache fallback paths in SessionCacheManager while retaining automatic legacy cleanup and adding Phase 3.4 end-to-end integration coverage."
+            )
+        ),
+        ReleaseChangelogEntry(
+            version = "v1.13.0",
+            buildNumber = 14,
+            date = "2026-11-27",
+            badge = "RELEASED",
+            highlights = listOf(
+                "Phase 3.3: Wired real tokenize/detokenize round-trips and context token breakdowns (system, history, prompt, headroom) across RuntimeOrchestrator, QuantRuntimeHost, and QuantTerminalViewModel.",
+                "Aligned embeddings & honest capability reporting: RuntimeOrchestrator.generateEmbedding returns dimensions, L2 norm, and elapsed timing only when RuntimeCapabilities.embeddings is ready; incompatible models and empty vectors throw EngineError.UnsupportedCapability; Vulkan backend fixes saveSession token count and sessionId state sync.",
+                "Calibrated benchmark contracts: corrected CPU & Vulkan isNativeBench=false with BenchmarkMeasurementMode.SEGMENTED_INFERENCE, added cancelBenchmark mid-run cancellation without GPU→CPU failover, and enforced Thermal Guard + benchmarking capability gates.",
+                "Wired Local OpenAI HTTP Server (127.0.0.1:11435) into Settings (LocalHttpServerCard toggle, loopback endpoint, served counter, live route gates) with mutex serialization, engine_busy protection, /v1/capabilities, and strict RuntimeCapabilities enforcement on /v1/chat/completions & /v1/embeddings."
+            )
+        ),
+        ReleaseChangelogEntry(
+            version = "v1.12.0",
+            buildNumber = 13,
+            date = "2026-11-27",
+            badge = "RELEASED",
+            highlights = listOf(
+                "Phase 3.2: Upgraded SessionCacheManager to structured JSON manifests (.manifest.json) fingerprinting modelId, modelVersion, file digest/size, tokenizerModel, vocabSize, chatTemplateSha256, n_ctx, n_batch, KV format, backendType, system prompt SHA-256, cached tokens, and turn count.",
+                "Added strict zero-tolerance KV cache compatibility validation that automatically deletes mismatched or legacy .llama_session caches on restore and surfaces SessionInvalidationEvent rebuild banners in ChatDetailScreen.",
+                "Removed the hardcoded 12-turn context truncation cap in favor of dynamic tokenizer-measured sliding history trimming (binary-searched for long histories), added EngineError.ContextOverflow pre-flight gating, and added manual Reset KV Cache actions.",
+                "Hardened generation cancellation across LlamaCppBackend, VulkanLlamaBackend, Vulkan JNI prefill chunk loops, ResilientFailoverBackend, and RuntimeOrchestrator so cancelled turns never deadlock mutexes, recover Ready state cleanly, and never overwrite healthy KV snapshots."
+            )
+        ),
+        ReleaseChangelogEntry(
+            version = "v1.11.0",
+            buildNumber = 12,
+            date = "2026-11-26",
+            badge = "RELEASED",
+            highlights = listOf(
+                "Phase 3.1: Added unified RuntimeCapabilities contract (chat, streaming, sessionPersistence, tokenization, embeddings, benchmarking, localHttpServer, gpuOffload, npuOffload) and ModelCapabilityRole (GENERATIVE_CHAT, DEDICATED_EMBEDDING, UNKNOWN) in :engine-core.",
+                "Upgraded GgufHeaderParser with buffered 64 KiB binary scanning and ModelRoleClassifier distinguishing dedicated encoder/embedding GGUFs (general.type, pooling_type > 0, encoder archs) from generative chat LLMs (chat_template, decoder archs) with file type, vocab size, and template SHA-256 inspection.",
+                "Synced live RuntimeCapabilities across LlamaCppBackend, VulkanLlamaBackend, ResilientFailoverBackend, NpuInferenceBackend, LocalHttpServer, and RuntimeOrchestrator — routing dedicated embedding GGUFs safely to CPU embedding mode.",
+                "Added Runtime Capabilities section in UnifiedCapabilitiesCard, GGUF role badges & metadata rows in ModelsScreen, and capability-gated chat banners/send guards in ChatDetailScreen."
+            )
+        ),
+        ReleaseChangelogEntry(
             version = "v1.10.0",
             buildNumber = 11,
             date = "2026-11-26",
-            badge = "CURRENT",
+            badge = "RELEASED",
             highlights = listOf(
                 "Phase 2.4: Retained ParcelFileDescriptor + mmap model loading with full file lifecycle governance across download, verification, mapping, unload, and safe deletion.",
                 "Added GGUF structural header + Hugging Face LFS SHA-256 verification (ModelFileVerifier & .verified.json sidecars) enforcing pre-load integrity checks in RuntimeOrchestrator and on-demand Verify actions.",

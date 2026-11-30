@@ -8,6 +8,40 @@ interface InferenceBackend {
     val lifecycleState: StateFlow<EngineLifecycleState>
     val versionInfo: EngineVersionInfo
     val capabilities: EngineCapabilities
+    val runtimeCapabilities: RuntimeCapabilities
+        get() {
+            val ready = lifecycleState.value as? EngineLifecycleState.Ready
+            if (ready == null) {
+                return RuntimeCapabilities(
+                    chat = false,
+                    streaming = false,
+                    sessionPersistence = false,
+                    tokenization = false,
+                    embeddings = false,
+                    benchmarking = false,
+                    localHttpServer = false,
+                    gpuOffload = capabilities.supportsGpuOffload,
+                    npuOffload = capabilities.supportsNpuOffload
+                )
+            }
+            val effectiveRole = ready.modelDetails?.modelRole?.takeIf { it != ModelCapabilityRole.UNKNOWN }
+                ?: ready.config.modelRole
+            val isDedicatedEmbedding = effectiveRole == ModelCapabilityRole.DEDICATED_EMBEDDING
+            val supportsChat = !isDedicatedEmbedding
+            val supportsEmb = capabilities.supportsEmbedding &&
+                (isDedicatedEmbedding || ready.config.enableEmbedding)
+            return RuntimeCapabilities(
+                chat = supportsChat,
+                streaming = supportsChat && capabilities.supportsStreaming,
+                sessionPersistence = supportsChat && capabilities.supportsKvSession,
+                tokenization = capabilities.supportsTokenize,
+                embeddings = supportsEmb,
+                benchmarking = supportsChat && capabilities.supportedBackends.isNotEmpty(),
+                localHttpServer = false,
+                gpuOffload = capabilities.supportsGpuOffload && (ready.modelDetails?.gpuActive == true || ready.config.gpuLayers > 0),
+                npuOffload = capabilities.supportsNpuOffload
+            )
+        }
 
     suspend fun initialize(config: EngineConfig)
     suspend fun validateModelFile(fileUri: String): Boolean

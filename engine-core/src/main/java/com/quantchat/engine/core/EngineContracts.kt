@@ -168,6 +168,38 @@ data class EngineCapabilities(
     val npuUnavailableReason: String? = null
 )
 
+enum class ModelCapabilityRole(val label: String, val badgeText: String) {
+    GENERATIVE_CHAT("Generative Chat", "CHAT LLM"),
+    DEDICATED_EMBEDDING("Dedicated Embedding", "EMBEDDING"),
+    UNKNOWN("Unclassified GGUF", "GGUF")
+}
+
+data class RuntimeCapabilities(
+    val chat: Boolean,
+    val streaming: Boolean,
+    val sessionPersistence: Boolean,
+    val tokenization: Boolean,
+    val embeddings: Boolean,
+    val benchmarking: Boolean,
+    val localHttpServer: Boolean,
+    val gpuOffload: Boolean,
+    val npuOffload: Boolean
+) {
+    companion object {
+        val UNLOADED_DEFAULT = RuntimeCapabilities(
+            chat = false,
+            streaming = false,
+            sessionPersistence = false,
+            tokenization = false,
+            embeddings = false,
+            benchmarking = false,
+            localHttpServer = false,
+            gpuOffload = false,
+            npuOffload = false
+        )
+    }
+}
+
 data class EngineModelDetails(
     val architecture: String? = null,
     val description: String? = null,
@@ -176,7 +208,13 @@ data class EngineModelDetails(
     val embeddingSize: Int? = null,
     val gpuActive: Boolean = false,
     val gpuFallbackReason: String? = null,
-    val rawMetadata: Map<String, String> = emptyMap()
+    val rawMetadata: Map<String, String> = emptyMap(),
+    val modelRole: ModelCapabilityRole = ModelCapabilityRole.UNKNOWN,
+    val roleReason: String? = null,
+    val poolingType: Int? = null,
+    val fileTypeLabel: String? = null,
+    val vocabSize: Int? = null,
+    val hasChatTemplate: Boolean = false
 )
 
 sealed interface EngineLifecycleState {
@@ -313,7 +351,8 @@ data class ModelConfig(
     val totalLayers: Int = 0,
     val useMmap: Boolean = true,
     val useMlock: Boolean = false,
-    val enableEmbedding: Boolean = false
+    val enableEmbedding: Boolean = false,
+    val modelRole: ModelCapabilityRole = ModelCapabilityRole.UNKNOWN
 )
 
 data class ChatTurn(
@@ -355,7 +394,8 @@ data class GenerationRequest(
     val repeatPenalty: Float = 1.1f,
     val threadsOverride: Int? = null,
     val threadPriority: InferenceThreadPriority = InferenceThreadPriority.DEFAULT,
-    val stopTokens: List<String> = DEFAULT_STOP_TOKENS
+    val stopTokens: List<String> = DEFAULT_STOP_TOKENS,
+    val useRawPrompt: Boolean = false
 ) {
     companion object {
         val DEFAULT_STOP_TOKENS = listOf(
@@ -385,6 +425,11 @@ sealed interface GenerationEvent {
     ) : GenerationEvent
 }
 
+enum class BenchmarkMeasurementMode(val label: String) {
+    SEGMENTED_INFERENCE("Segmented Prefill/Decode Timing"),
+    STANDALONE_LLAMA_BENCH("Standalone llama-bench")
+}
+
 data class BenchmarkResult(
     val prefillTokensPerSec: Float,
     val decodeTokensPerSec: Float,
@@ -392,7 +437,14 @@ data class BenchmarkResult(
     val decodeTokens: Int,
     val elapsedMs: Long,
     val isNativeBench: Boolean,
-    val notes: String
+    val notes: String,
+    val measurementMode: BenchmarkMeasurementMode = if (isNativeBench) {
+        BenchmarkMeasurementMode.STANDALONE_LLAMA_BENCH
+    } else {
+        BenchmarkMeasurementMode.SEGMENTED_INFERENCE
+    },
+    val prefillElapsedMs: Long = 0L,
+    val decodeElapsedMs: Long = 0L
 )
 
 data class SessionSaveResult(
@@ -400,3 +452,75 @@ data class SessionSaveResult(
     val path: String,
     val tokensSaved: Int
 )
+
+data class TokenizeRoundTripResult(
+    val inputText: String,
+    val tokenIds: IntArray,
+    val decodedText: String,
+    val tokenCount: Int,
+    val elapsedMs: Long,
+    val roundTripExact: Boolean
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is TokenizeRoundTripResult) return false
+        return inputText == other.inputText &&
+            tokenIds.contentEquals(other.tokenIds) &&
+            decodedText == other.decodedText &&
+            tokenCount == other.tokenCount &&
+            elapsedMs == other.elapsedMs &&
+            roundTripExact == other.roundTripExact
+    }
+
+    override fun hashCode(): Int {
+        var result = inputText.hashCode()
+        result = 31 * result + tokenIds.contentHashCode()
+        result = 31 * result + decodedText.hashCode()
+        result = 31 * result + tokenCount
+        result = 31 * result + elapsedMs.hashCode()
+        result = 31 * result + roundTripExact.hashCode()
+        return result
+    }
+}
+
+data class ContextTokenBreakdown(
+    val systemPromptTokens: Int,
+    val historyTokens: Int,
+    val userPromptTokens: Int,
+    val totalPromptTokens: Int,
+    val contextLimit: Int,
+    val availableGenerationTokens: Int
+)
+
+data class EmbeddingResult(
+    val vector: FloatArray,
+    val dimensions: Int,
+    val l2Norm: Float,
+    val elapsedMs: Long,
+    val modelId: String,
+    val backendId: String
+) {
+    fun previewValues(limit: Int = 6): List<Float> =
+        vector.take(limit.coerceAtLeast(0))
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is EmbeddingResult) return false
+        return vector.contentEquals(other.vector) &&
+            dimensions == other.dimensions &&
+            l2Norm == other.l2Norm &&
+            elapsedMs == other.elapsedMs &&
+            modelId == other.modelId &&
+            backendId == other.backendId
+    }
+
+    override fun hashCode(): Int {
+        var result = vector.contentHashCode()
+        result = 31 * result + dimensions
+        result = 31 * result + l2Norm.hashCode()
+        result = 31 * result + elapsedMs.hashCode()
+        result = 31 * result + modelId.hashCode()
+        result = 31 * result + backendId.hashCode()
+        return result
+    }
+}

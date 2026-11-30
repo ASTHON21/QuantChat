@@ -181,6 +181,86 @@ object ForegroundServiceLauncher {
         }
     }
 
+    fun startOrUpdateLocalApiService(
+        context: Context,
+        snapshot: LocalApiServiceSnapshot
+    ): ForegroundLaunchOutcome {
+        QuantNotificationChannels.ensureChannels(context)
+        BackgroundTaskRegistry.refreshNotificationPermission(context)
+
+        val current = BackgroundTaskRegistry.status.value.localApiService
+        if (current.foregroundActive) {
+            val updated = snapshot.copy(
+                foregroundActive = true,
+                lastLaunchOutcome = ForegroundLaunchOutcome.STARTED
+            )
+            BackgroundTaskRegistry.updateLocalApiService(updated)
+            QuantNotificationChannels.postNotificationIfPermitted(
+                context = context,
+                id = QuantNotificationChannels.NOTIFICATION_ID_LOCAL_API,
+                notification = QuantNotificationChannels.buildLocalApiNotification(context, updated)
+            )
+            return ForegroundLaunchOutcome.STARTED
+        }
+
+        if (!isAppForegroundEligible(context)) {
+            val blocked = snapshot.copy(
+                foregroundActive = false,
+                phaseLabel = "Active without FGS (background start policy)",
+                lastLaunchOutcome = ForegroundLaunchOutcome.BLOCKED_BACKGROUND_RESTRICTION
+            )
+            BackgroundTaskRegistry.updateLocalApiService(blocked)
+            return ForegroundLaunchOutcome.BLOCKED_BACKGROUND_RESTRICTION
+        }
+
+        val intent = Intent(context, LocalApiForegroundService::class.java).apply {
+            action = LocalApiForegroundService.ACTION_START_OR_UPDATE
+        }
+        BackgroundTaskRegistry.updateLocalApiService(
+            snapshot.copy(lastLaunchOutcome = ForegroundLaunchOutcome.STARTED)
+        )
+        return launchForegroundServiceSafely(
+            context = context,
+            intent = intent,
+            onBlocked = {
+                BackgroundTaskRegistry.updateLocalApiService(
+                    snapshot.copy(
+                        foregroundActive = false,
+                        phaseLabel = "Blocked by background FGS policy",
+                        lastLaunchOutcome = ForegroundLaunchOutcome.BLOCKED_BACKGROUND_RESTRICTION
+                    )
+                )
+            },
+            onFailed = {
+                BackgroundTaskRegistry.updateLocalApiService(
+                    snapshot.copy(
+                        foregroundActive = false,
+                        phaseLabel = "Launch failed",
+                        lastLaunchOutcome = ForegroundLaunchOutcome.FAILED
+                    )
+                )
+            }
+        )
+    }
+
+    fun stopLocalApiService(
+        context: Context,
+        finalPhaseLabel: String = "Stopped"
+    ) {
+        val current = BackgroundTaskRegistry.status.value.localApiService
+        BackgroundTaskRegistry.updateLocalApiService(
+            current.copy(
+                isRunning = false,
+                foregroundActive = false,
+                phaseLabel = finalPhaseLabel
+            )
+        )
+        QuantNotificationChannels.cancelNotification(context, QuantNotificationChannels.NOTIFICATION_ID_LOCAL_API)
+        runCatching {
+            context.stopService(Intent(context, LocalApiForegroundService::class.java))
+        }
+    }
+
     private fun launchForegroundServiceSafely(
         context: Context,
         intent: Intent,

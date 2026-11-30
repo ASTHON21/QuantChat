@@ -37,6 +37,12 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import com.quantchat.server.LanNetworkPreflight
+import com.quantchat.server.LocalHttpServer
+import com.quantchat.server.LocalServerConfig
+import com.quantchat.server.LocalServerTokenGenerator
+import java.net.Inet4Address
+import java.net.NetworkInterface
 import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -57,6 +63,12 @@ private val KEY_CALIBRATED_DEVICE_SIG = stringPreferencesKey("calibrated_device_
 private val KEY_ACCELERATOR_PREFERENCE = stringPreferencesKey("accelerator_preference")
 private val KEY_AUTO_GPU_OFFLOAD = booleanPreferencesKey("auto_gpu_offload")
 private val KEY_MANUAL_GPU_LAYERS = intPreferencesKey("manual_gpu_layers")
+private val KEY_LOCAL_SERVER_PORT = intPreferencesKey("local_server_port")
+private val KEY_LOCAL_SERVER_LAN_ENABLED = booleanPreferencesKey("local_server_lan_enabled")
+private val KEY_LOCAL_SERVER_TOKEN_ON_LOOPBACK = booleanPreferencesKey("local_server_token_on_loopback")
+private val KEY_LOCAL_SERVER_BEARER_TOKEN = stringPreferencesKey("local_server_bearer_token")
+private val KEY_LOCAL_SERVER_IDLE_MINUTES = intPreferencesKey("local_server_idle_minutes")
+private val KEY_THEME_MODE = stringPreferencesKey("app_theme_mode")
 
 class HfAuthRequiredException(message: String) : IOException(message)
 class HfNetworkException(message: String) : IOException(message)
@@ -122,7 +134,16 @@ class HuggingFaceModelRepository(private val context: Context) {
             calibratedDeviceSignature = prefs[KEY_CALIBRATED_DEVICE_SIG],
             acceleratorPreference = acceleratorPref,
             autoGpuLayerOffload = prefs[KEY_AUTO_GPU_OFFLOAD] ?: true,
-            manualGpuLayers = (prefs[KEY_MANUAL_GPU_LAYERS] ?: 0).coerceIn(0, 128)
+            manualGpuLayers = (prefs[KEY_MANUAL_GPU_LAYERS] ?: 0).coerceIn(0, 128),
+            localServerPort = (prefs[KEY_LOCAL_SERVER_PORT] ?: LocalHttpServer.DEFAULT_PORT)
+                .coerceIn(LocalServerConfig.MIN_PORT, LocalServerConfig.MAX_PORT),
+            localServerLanEnabled = prefs[KEY_LOCAL_SERVER_LAN_ENABLED] ?: false,
+            localServerRequireTokenOnLoopback = prefs[KEY_LOCAL_SERVER_TOKEN_ON_LOOPBACK] ?: false,
+            localServerBearerToken = prefs[KEY_LOCAL_SERVER_BEARER_TOKEN].orEmpty(),
+            localServerIdleTimeoutMinutes = (prefs[KEY_LOCAL_SERVER_IDLE_MINUTES]
+                ?: LocalServerConfig.DEFAULT_IDLE_TIMEOUT_MINUTES).coerceIn(0, 240),
+            themeMode = AppThemeMode.entries.firstOrNull { it.name == prefs[KEY_THEME_MODE] }
+                ?: AppThemeMode.SYSTEM
         )
     }
 
@@ -168,7 +189,55 @@ class HuggingFaceModelRepository(private val context: Context) {
             prefs[KEY_ACCELERATOR_PREFERENCE] = settings.acceleratorPreference.name
             prefs[KEY_AUTO_GPU_OFFLOAD] = settings.autoGpuLayerOffload
             prefs[KEY_MANUAL_GPU_LAYERS] = settings.manualGpuLayers.coerceIn(0, 128)
+            prefs[KEY_LOCAL_SERVER_PORT] = settings.localServerPort
+                .coerceIn(LocalServerConfig.MIN_PORT, LocalServerConfig.MAX_PORT)
+            prefs[KEY_LOCAL_SERVER_LAN_ENABLED] = settings.localServerLanEnabled
+            prefs[KEY_LOCAL_SERVER_TOKEN_ON_LOOPBACK] = settings.localServerRequireTokenOnLoopback
+            if (settings.localServerBearerToken.isBlank()) {
+                prefs.remove(KEY_LOCAL_SERVER_BEARER_TOKEN)
+            } else {
+                prefs[KEY_LOCAL_SERVER_BEARER_TOKEN] = settings.localServerBearerToken.trim()
+            }
+            prefs[KEY_LOCAL_SERVER_IDLE_MINUTES] = settings.localServerIdleTimeoutMinutes.coerceIn(0, 240)
+            prefs[KEY_THEME_MODE] = settings.themeMode.name
         }
+    }
+
+    suspend fun saveThemeMode(mode: AppThemeMode) {
+        context.hfDataStore.edit { prefs ->
+            prefs[KEY_THEME_MODE] = mode.name
+        }
+    }
+
+    suspend fun saveLocalServerPreferences(
+        port: Int,
+        lanEnabled: Boolean,
+        requireTokenOnLoopback: Boolean,
+        bearerToken: String,
+        idleTimeoutMinutes: Int
+    ) {
+        context.hfDataStore.edit { prefs ->
+            prefs[KEY_LOCAL_SERVER_PORT] = port.coerceIn(LocalServerConfig.MIN_PORT, LocalServerConfig.MAX_PORT)
+            prefs[KEY_LOCAL_SERVER_LAN_ENABLED] = lanEnabled
+            prefs[KEY_LOCAL_SERVER_TOKEN_ON_LOOPBACK] = requireTokenOnLoopback
+            val cleanToken = bearerToken.trim()
+            if (cleanToken.isEmpty()) {
+                prefs.remove(KEY_LOCAL_SERVER_BEARER_TOKEN)
+            } else {
+                prefs[KEY_LOCAL_SERVER_BEARER_TOKEN] = cleanToken
+            }
+            prefs[KEY_LOCAL_SERVER_IDLE_MINUTES] = idleTimeoutMinutes.coerceIn(0, 240)
+        }
+    }
+
+    suspend fun ensureLocalServerToken(): String {
+        var resolved = ""
+        context.hfDataStore.edit { prefs ->
+            val existing = prefs[KEY_LOCAL_SERVER_BEARER_TOKEN].orEmpty().trim()
+            resolved = existing.ifEmpty { LocalServerTokenGenerator.generateToken() }
+            prefs[KEY_LOCAL_SERVER_BEARER_TOKEN] = resolved
+        }
+        return resolved
     }
 
     suspend fun saveCalibratedThreads(optimalThreads: Int, deviceSignature: String) {
@@ -319,6 +388,58 @@ class HuggingFaceModelRepository(private val context: Context) {
         val caps = cm.getNetworkCapabilities(network) ?: return false
         return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
+
+    fun checkLanPreflight(): LanNetworkPreflight {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return LanNetworkPreflight(false, null, "ConnectivityManager unavailable.")
+        val network = cm.activeNetwork
+            ?: return LanNetworkPreflight(false, null, "No active network interface detected. Connect to Wi-Fi before enabling LAN access.")
+        val caps = cm.getNetworkCapabilities(network)
+            ?: return LanNetworkPreflight(false, null, "Unable to inspect network capabilities.")
+        val hasLocalTransport = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        if (!hasLocalTransport) {
+            return LanNetworkPreflight(
+                lanAvailable = false,
+                lanIpAddress = null,
+                reason = "LAN access requires Wi-Fi or Ethernet (blocked on cellular-only connections)."
+            )
+        }
+        val linkProps = cm.getLinkProperties(network)
+        val linkIpv4 = linkProps?.linkAddresses
+            ?.mapNotNull { it.address as? Inet4Address }
+            ?.firstOrNull { !it.isLoopbackAddress && it.isSiteLocalAddress }
+            ?.hostAddress
+            ?: linkProps?.linkAddresses
+                ?.mapNotNull { it.address as? Inet4Address }
+                ?.firstOrNull { !it.isLoopbackAddress }
+                ?.hostAddress
+            ?: findSiteLocalIpv4FromInterfaces()
+
+        return LanNetworkPreflight(
+            lanAvailable = true,
+            lanIpAddress = linkIpv4,
+            reason = null
+        )
+    }
+
+    private fun findSiteLocalIpv4FromInterfaces(): String? =
+        runCatching {
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching null
+            while (ifaces.hasMoreElements()) {
+                val nif = ifaces.nextElement()
+                if (!nif.isUp || nif.isLoopback) continue
+                val addrs = nif.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr is Inet4Address && !addr.isLoopbackAddress && addr.isSiteLocalAddress) {
+                        return@runCatching addr.hostAddress
+                    }
+                }
+            }
+            null
+        }.getOrNull()
 
     suspend fun searchGgufModels(query: String, token: String?): List<HubModelItem> =
         withContext(Dispatchers.IO) {

@@ -9,7 +9,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -17,14 +19,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import com.example.ui.theme.QuantEmerald
-import com.example.ui.theme.QuantOnSurface
-import com.example.ui.theme.QuantOnSurfaceVariant
-import com.example.ui.theme.QuantOutline
-import com.example.ui.theme.QuantRose
-import com.example.ui.theme.QuantSurfaceContainer
-import com.example.ui.theme.QuantSurfaceLowest
 import com.example.ui.theme.QuantTextStyles
+import com.example.ui.theme.QuantTheme
 import com.quantchat.integration.BackgroundServicesStatus
 import com.quantchat.integration.ForegroundLaunchOutcome
 
@@ -35,14 +31,18 @@ fun BackgroundServicesCard(
     onRequestNotificationsPermission: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val colors = MaterialTheme.colorScheme
+    val semantic = QuantTheme.colors
+
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(4.dp))
-            .background(QuantSurfaceContainer)
-            .padding(horizontal = 9.dp, vertical = 8.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(colors.surfaceContainer)
+            .border(1.dp, colors.outlineVariant.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+            .padding(14.dp)
             .testTag("background_services_card"),
-        verticalArrangement = Arrangement.spacedBy(5.dp)
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -51,19 +51,20 @@ fun BackgroundServicesCard(
         ) {
             Text(
                 text = "BACKGROUND & FOREGROUND SERVICES",
-                style = QuantTextStyles.LabelSm,
-                color = QuantEmerald
+                style = QuantTextStyles.LabelSm.copy(fontWeight = FontWeight.SemiBold),
+                color = semantic.emerald
             )
             Text(
                 text = "Run Maintenance",
                 style = QuantTextStyles.LabelSm.copy(fontWeight = FontWeight.SemiBold),
-                color = QuantEmerald,
+                color = semantic.onEmeraldContainer,
                 modifier = Modifier
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(QuantSurfaceLowest)
-                    .border(0.8.dp, QuantEmerald.copy(alpha = 0.4f), RoundedCornerShape(4.dp))
+                    .minimumInteractiveComponentSize()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(semantic.emeraldContainer)
+                    .border(0.8.dp, semantic.emerald.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
                     .clickable(onClick = onRunMaintenanceNow)
-                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                    .padding(horizontal = 10.dp, vertical = 5.dp)
                     .testTag("run_maintenance_button")
             )
         }
@@ -79,11 +80,11 @@ fun BackgroundServicesCard(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text(text = "ModelDownloadService", style = QuantTextStyles.LabelSm, color = QuantOutline)
+            Text(text = "ModelDownloadService", style = QuantTextStyles.LabelSm, color = colors.onSurfaceVariant)
             Text(
                 text = dlLabel,
                 style = QuantTextStyles.DataTabular,
-                color = if (dl.foregroundActive) QuantEmerald else QuantOnSurfaceVariant
+                color = if (dl.foregroundActive) semantic.emerald else colors.onSurface
             )
         }
 
@@ -98,11 +99,32 @@ fun BackgroundServicesCard(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text(text = "InferenceForegroundService", style = QuantTextStyles.LabelSm, color = QuantOutline)
+            Text(text = "InferenceForegroundService", style = QuantTextStyles.LabelSm, color = colors.onSurfaceVariant)
             Text(
                 text = infLabel,
                 style = QuantTextStyles.DataTabular,
-                color = if (inf.foregroundActive) QuantEmerald else QuantOnSurfaceVariant
+                color = if (inf.foregroundActive) semantic.emerald else colors.onSurface
+            )
+        }
+
+        val apiSvc = status.localApiService
+        val apiLabel = when {
+            apiSvc.foregroundActive -> "FGS specialUse Active · ${apiSvc.phaseLabel}"
+            apiSvc.lastLaunchOutcome == ForegroundLaunchOutcome.BLOCKED_BACKGROUND_RESTRICTION ->
+                "Blocked by OS Background FGS Policy"
+            else -> apiSvc.phaseLabel
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("background_local_api_service_row"),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(text = "LocalApiForegroundService", style = QuantTextStyles.LabelSm, color = colors.onSurfaceVariant)
+            Text(
+                text = apiLabel,
+                style = QuantTextStyles.DataTabular,
+                color = if (apiSvc.foregroundActive) semantic.emerald else colors.onSurface
             )
         }
 
@@ -110,11 +132,11 @@ fun BackgroundServicesCard(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text(text = "ModelMaintenanceWorker", style = QuantTextStyles.LabelSm, color = QuantOutline)
+            Text(text = "ModelMaintenanceWorker", style = QuantTextStyles.LabelSm, color = colors.onSurfaceVariant)
             Text(
                 text = status.maintenanceStateLabel,
                 style = QuantTextStyles.DataTabular,
-                color = if (status.lastMaintenanceReport?.deferredByThermal == true) QuantRose else QuantOnSurface
+                color = if (status.lastMaintenanceReport?.deferredByThermal == true) semantic.rose else colors.onSurface
             )
         }
 
@@ -123,13 +145,13 @@ fun BackgroundServicesCard(
             Text(
                 text = report.summary,
                 style = QuantTextStyles.LabelSm,
-                color = if (report.corruptGgufCount > 0 || report.deferredByThermal) QuantRose else QuantOutline
+                color = if (report.corruptGgufCount > 0 || report.deferredByThermal) semantic.rose else colors.onSurfaceVariant
             )
         } else {
             Text(
                 text = status.nextScheduledMaintenanceNote,
                 style = QuantTextStyles.LabelSm,
-                color = QuantOutline
+                color = colors.onSurfaceVariant
             )
         }
 
@@ -137,28 +159,29 @@ fun BackgroundServicesCard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(QuantRose.copy(alpha = 0.14f))
-                    .border(0.8.dp, QuantRose.copy(alpha = 0.45f), RoundedCornerShape(4.dp))
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(semantic.roseContainer.copy(alpha = 0.6f))
+                    .border(1.dp, semantic.rose.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
                     text = "POST_NOTIFICATIONS denied — allow alerts for visible FGS progress",
                     style = QuantTextStyles.LabelSm,
-                    color = QuantRose,
+                    color = semantic.onRoseContainer,
                     modifier = Modifier.weight(1f).padding(end = 8.dp)
                 )
                 Text(
                     text = "Allow",
                     style = QuantTextStyles.LabelSm.copy(fontWeight = FontWeight.SemiBold),
-                    color = QuantOnSurface,
+                    color = semantic.onRose,
                     modifier = Modifier
-                        .clip(RoundedCornerShape(4.dp))
-                        .background(QuantRose)
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(semantic.rose)
                         .clickable(onClick = onRequestNotificationsPermission)
-                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
                         .testTag("enable_notifications_button")
                 )
             }

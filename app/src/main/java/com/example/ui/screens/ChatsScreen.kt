@@ -25,17 +25,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Tune
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
@@ -49,25 +45,15 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.AppReleaseInfo
 import com.example.data.ChatThread
 import com.example.data.LocalRuntimeState
 import com.example.data.LocalWeightFile
-import com.example.ui.theme.QuantEmerald
-import com.example.ui.theme.QuantEmeraldContainer
-import com.example.ui.theme.QuantError
-import com.example.ui.theme.QuantOnEmeraldContainer
-import com.example.ui.theme.QuantOnSurface
-import com.example.ui.theme.QuantOnSurfaceVariant
-import com.example.ui.theme.QuantOutline
-import com.example.ui.theme.QuantSurface
-import com.example.ui.theme.QuantSurfaceContainer
-import com.example.ui.theme.QuantSurfaceHigh
-import com.example.ui.theme.QuantSurfaceLow
-import com.example.ui.theme.QuantSurfaceLowest
+import com.example.ui.components.ChatThreadCard
+import com.example.ui.components.ChatsEmptyWorkspaceCard
 import com.example.ui.theme.QuantTextStyles
+import com.example.ui.theme.QuantTheme
 
 @Composable
 fun ChatsScreen(
@@ -84,6 +70,9 @@ fun ChatsScreen(
     onGoToModels: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val colors = MaterialTheme.colorScheme
+    val semantic = QuantTheme.colors
+
     val filteredThreads = remember(threads, searchQuery) {
         val q = searchQuery.trim().lowercase()
         if (q.isEmpty()) threads
@@ -97,7 +86,7 @@ fun ChatsScreen(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(QuantSurface),
+            .background(colors.background),
         contentAlignment = Alignment.TopCenter
     ) {
         Column(
@@ -105,17 +94,16 @@ fun ChatsScreen(
                 .widthIn(max = 720.dp)
                 .fillMaxSize()
         ) {
-            // Header Bar
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(QuantSurface.copy(alpha = 0.92f))
+                    .background(colors.background)
                     .statusBarsPadding()
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(56.dp)
+                        .height(58.dp)
                         .padding(horizontal = 16.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
@@ -129,21 +117,22 @@ fun ChatsScreen(
                             contentDescription = "QuantChat Logo",
                             contentScale = ContentScale.Crop,
                             modifier = Modifier
-                                .size(28.dp)
-                                .clip(RoundedCornerShape(6.dp))
+                                .size(30.dp)
+                                .clip(RoundedCornerShape(10.dp))
                         )
                         Text(
                             text = "Chats",
-                            style = QuantTextStyles.HeadlineLg.copy(fontWeight = FontWeight.Medium),
-                            color = QuantOnSurface
+                            style = QuantTextStyles.HeadlineLg.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.onSurface
                         )
                         Text(
                             text = "${threads.size}",
-                            style = QuantTextStyles.LabelSm.copy(fontSize = 11.sp),
-                            color = QuantOutline,
+                            style = QuantTextStyles.LabelSm.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.onSurfaceVariant,
                             modifier = Modifier
-                                .background(QuantSurfaceContainer, RoundedCornerShape(4.dp))
-                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                .clip(RoundedCornerShape(50))
+                                .background(colors.surfaceContainerHigh)
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
                         )
                         Box(
                             modifier = Modifier
@@ -154,13 +143,12 @@ fun ChatsScreen(
                         ) {
                             Text(
                                 text = "v${AppReleaseInfo.versionName}",
-                                style = QuantTextStyles.LabelSm.copy(fontSize = 11.sp),
-                                color = QuantEmerald,
+                                style = QuantTextStyles.LabelSm.copy(fontWeight = FontWeight.SemiBold),
+                                color = semantic.onEmeraldContainer,
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(4.dp))
-                                    .background(QuantEmerald.copy(alpha = 0.12f))
-                                    .border(0.8.dp, QuantEmerald.copy(alpha = 0.35f), RoundedCornerShape(4.dp))
-                                    .padding(horizontal = 7.dp, vertical = 3.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(semantic.emeraldContainer)
+                                    .padding(horizontal = 9.dp, vertical = 4.dp)
                             )
                         }
                     }
@@ -174,8 +162,8 @@ fun ChatsScreen(
                         ) {
                             Icon(
                                 imageVector = Icons.Outlined.Tune,
-                                contentDescription = "Inference Settings",
-                                tint = QuantOutline,
+                                contentDescription = "Quick Chat Settings",
+                                tint = colors.onSurfaceVariant,
                                 modifier = Modifier.size(20.dp)
                             )
                         }
@@ -188,22 +176,43 @@ fun ChatsScreen(
                             Icon(
                                 imageVector = Icons.Outlined.EditNote,
                                 contentDescription = "New Chat",
-                                tint = QuantEmerald,
+                                tint = semantic.emerald,
                                 modifier = Modifier.size(22.dp)
                             )
                         }
                     }
                 }
-                HorizontalDivider(color = QuantSurfaceHigh.copy(alpha = 0.45f), thickness = 0.8.dp)
             }
 
-            // Local llama.cpp Runtime Status Strip
+            val (stripBg, stripBorder, stripTextColor) = when (runtimeState) {
+                is LocalRuntimeState.Ready,
+                is LocalRuntimeState.Loading -> Triple(
+                    semantic.emeraldContainer.copy(alpha = 0.5f),
+                    semantic.emerald.copy(alpha = 0.4f),
+                    semantic.onEmeraldContainer
+                )
+                is LocalRuntimeState.Error -> Triple(
+                    semantic.roseContainer.copy(alpha = 0.6f),
+                    semantic.rose.copy(alpha = 0.45f),
+                    semantic.onRoseContainer
+                )
+                is LocalRuntimeState.Unloaded -> Triple(
+                    colors.surfaceContainerLow,
+                    colors.outlineVariant.copy(alpha = 0.5f),
+                    colors.onSurfaceVariant
+                )
+            }
+
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(QuantSurfaceLowest)
+                    .padding(horizontal = 16.dp, vertical = 6.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(stripBg)
+                    .border(1.dp, stripBorder, RoundedCornerShape(16.dp))
                     .clickable(onClick = onGoToModels)
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                    .testTag("chats_runtime_status_pill"),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -215,14 +224,14 @@ fun ChatsScreen(
                     when (runtimeState) {
                         is LocalRuntimeState.Loading -> {
                             CircularProgressIndicator(
-                                color = QuantEmerald,
-                                strokeWidth = 1.8.dp,
-                                modifier = Modifier.size(12.dp)
+                                color = semantic.emerald,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(13.dp)
                             )
                             Text(
-                                text = "LOADING · ${runtimeState.file.displayFileName}...",
-                                style = QuantTextStyles.LabelSm,
-                                color = QuantEmerald,
+                                text = "Loading ${runtimeState.file.displayFileName}...",
+                                style = QuantTextStyles.LabelMd.copy(fontWeight = FontWeight.Medium),
+                                color = stripTextColor,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -230,14 +239,14 @@ fun ChatsScreen(
                         is LocalRuntimeState.Ready -> {
                             Box(
                                 modifier = Modifier
-                                    .size(7.dp)
+                                    .size(8.dp)
                                     .clip(CircleShape)
-                                    .background(QuantEmerald)
+                                    .background(semantic.emerald)
                             )
                             Text(
-                                text = "LOCAL READY · ${runtimeState.file.displayFileName}",
-                                style = QuantTextStyles.LabelSm,
-                                color = QuantEmerald,
+                                text = "Ready · ${runtimeState.file.displayFileName}",
+                                style = QuantTextStyles.LabelMd.copy(fontWeight = FontWeight.SemiBold),
+                                color = stripTextColor,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -245,14 +254,14 @@ fun ChatsScreen(
                         is LocalRuntimeState.Error -> {
                             Box(
                                 modifier = Modifier
-                                    .size(7.dp)
+                                    .size(8.dp)
                                     .clip(CircleShape)
-                                    .background(QuantError)
+                                    .background(semantic.rose)
                             )
                             Text(
-                                text = "RUNTIME ERROR · Tap to inspect Models",
-                                style = QuantTextStyles.LabelSm,
-                                color = QuantError,
+                                text = "Runtime error · Tap to inspect Models",
+                                style = QuantTextStyles.LabelMd.copy(fontWeight = FontWeight.SemiBold),
+                                color = stripTextColor,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -260,18 +269,18 @@ fun ChatsScreen(
                         is LocalRuntimeState.Unloaded -> {
                             Box(
                                 modifier = Modifier
-                                    .size(7.dp)
+                                    .size(8.dp)
                                     .clip(CircleShape)
-                                    .background(QuantOutline)
+                                    .background(colors.outline)
                             )
                             Text(
                                 text = if (readyLocalFiles.isEmpty()) {
-                                    "NO GGUF DOWNLOADED · Tap to get 3.8B–4B model"
+                                    "No GGUF downloaded · Tap to browse models"
                                 } else {
-                                    "${readyLocalFiles.size} LOCAL GGUF READY · Tap to load"
+                                    "${readyLocalFiles.size} local GGUF ready · Tap to load"
                                 },
-                                style = QuantTextStyles.LabelSm,
-                                color = QuantOutline,
+                                style = QuantTextStyles.LabelMd,
+                                color = stripTextColor,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -279,34 +288,33 @@ fun ChatsScreen(
                     }
                 }
                 Text(
-                    text = "MODELS →",
-                    style = QuantTextStyles.LabelSm,
-                    color = QuantOnSurfaceVariant,
+                    text = "Models →",
+                    style = QuantTextStyles.LabelSm.copy(fontWeight = FontWeight.SemiBold),
+                    color = semantic.emerald,
                     modifier = Modifier.padding(start = 8.dp)
                 )
             }
-            HorizontalDivider(color = QuantSurfaceHigh.copy(alpha = 0.35f), thickness = 0.8.dp)
 
-            // Search Input Bar (shown when threads exist)
             if (threads.isNotEmpty()) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                        .padding(horizontal = 16.dp, vertical = 8.dp)
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(QuantSurfaceLow.copy(alpha = 0.78f), RoundedCornerShape(4.dp))
-                            .border(1.dp, QuantSurfaceHigh.copy(alpha = 0.5f), RoundedCornerShape(4.dp))
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                            .clip(RoundedCornerShape(28.dp))
+                            .background(colors.surfaceContainerHigh)
+                            .border(1.dp, colors.outlineVariant.copy(alpha = 0.45f), RoundedCornerShape(28.dp))
+                            .padding(horizontal = 14.dp, vertical = 11.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(
                             imageVector = Icons.Outlined.Search,
                             contentDescription = "Search chats",
-                            tint = QuantOutline,
-                            modifier = Modifier.size(16.dp)
+                            tint = colors.onSurfaceVariant,
+                            modifier = Modifier.size(17.dp)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Box(modifier = Modifier.weight(1f)) {
@@ -314,15 +322,15 @@ fun ChatsScreen(
                                 Text(
                                     text = "Search local conversations...",
                                     style = QuantTextStyles.BodySm,
-                                    color = QuantOutline
+                                    color = colors.onSurfaceVariant
                                 )
                             }
                             BasicTextField(
                                 value = searchQuery,
                                 onValueChange = onSearchQueryChange,
                                 singleLine = true,
-                                textStyle = QuantTextStyles.BodySm.copy(color = QuantOnSurface),
-                                cursorBrush = SolidColor(QuantEmerald),
+                                textStyle = QuantTextStyles.BodySm.copy(color = colors.onSurface),
+                                cursorBrush = SolidColor(semantic.emerald),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .testTag("chats_search_input")
@@ -332,74 +340,18 @@ fun ChatsScreen(
                 }
             }
 
-            // Thread List or Clean Empty State
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(bottom = 24.dp)
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 if (threads.isEmpty()) {
                     item(key = "empty_workspace") {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 20.dp, vertical = 32.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(QuantSurfaceLowest)
-                                .border(1.dp, QuantSurfaceHigh, RoundedCornerShape(8.dp))
-                                .padding(22.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Text(
-                                text = "100% OFFLINE GGUF CHAT",
-                                style = QuantTextStyles.LabelSm,
-                                color = QuantEmerald
-                            )
-                            Text(
-                                text = "No Conversations Yet",
-                                style = QuantTextStyles.HeadlineMd,
-                                color = QuantOnSurface
-                            )
-                            Text(
-                                text = "Chats run completely offline via llama.cpp against .gguf weights stored on your device. No cloud API keys or data leave your phone.",
-                                style = QuantTextStyles.BodySm,
-                                color = QuantOnSurfaceVariant
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Button(
-                                onClick = onCreateNewChat,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(48.dp)
-                                    .testTag("empty_start_chat_button"),
-                                shape = RoundedCornerShape(6.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = QuantEmeraldContainer,
-                                    contentColor = QuantOnEmeraldContainer
-                                )
-                            ) {
-                                Text(
-                                    text = "Start New Chat",
-                                    style = QuantTextStyles.LabelLg.copy(fontWeight = FontWeight.SemiBold)
-                                )
-                            }
-                            if (readyLocalFiles.isEmpty()) {
-                                OutlinedButton(
-                                    onClick = onGoToModels,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(48.dp)
-                                        .testTag("empty_go_models_button"),
-                                    shape = RoundedCornerShape(6.dp)
-                                ) {
-                                    Text(
-                                        text = "Download / Import GGUF Model",
-                                        style = QuantTextStyles.LabelMd,
-                                        color = QuantEmerald
-                                    )
-                                }
-                            }
-                        }
+                        ChatsEmptyWorkspaceCard(
+                            hasLocalModels = readyLocalFiles.isNotEmpty(),
+                            onCreateNewChat = onCreateNewChat,
+                            onGoToModels = onGoToModels
+                        )
                     }
                 } else if (filteredThreads.isEmpty()) {
                     item(key = "empty_search") {
@@ -413,103 +365,25 @@ fun ChatsScreen(
                             Text(
                                 text = "No matching conversations",
                                 style = QuantTextStyles.HeadlineMd,
-                                color = QuantOnSurfaceVariant
+                                color = colors.onSurface
                             )
                             Text(
-                                text = "Clear the search bar or tap the compose button to start a new chat.",
+                                text = "Clear the search bar or tap compose to start a new chat.",
                                 style = QuantTextStyles.BodySm,
-                                color = QuantOutline
+                                color = colors.onSurfaceVariant
                             )
                         }
                     }
                 } else {
                     items(filteredThreads, key = { it.id }) { thread ->
-                        ChatThreadRow(
+                        ChatThreadCard(
                             thread = thread,
                             onClick = { onOpenThread(thread.id) },
                             onDelete = { onDeleteThread(thread.id) }
                         )
-                        HorizontalDivider(
-                            color = QuantSurfaceHigh.copy(alpha = 0.35f),
-                            thickness = 0.8.dp
-                        )
                     }
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun ChatThreadRow(
-    thread: ChatThread,
-    onClick: () -> Unit,
-    onDelete: () -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("chat_thread_${thread.id}")
-            .clickable(onClick = onClick)
-            .padding(start = 16.dp, end = 6.dp, top = 12.dp, bottom = 12.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = thread.title,
-                    style = QuantTextStyles.BodyLg.copy(
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Medium
-                    ),
-                    color = QuantOnSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(end = 10.dp)
-                )
-                Text(
-                    text = thread.timestampLabel,
-                    style = QuantTextStyles.LabelSm.copy(fontSize = 11.sp),
-                    color = QuantOutline
-                )
-            }
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = thread.preview,
-                style = QuantTextStyles.BodySm.copy(fontSize = 13.sp),
-                color = QuantOutline,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            if (!thread.modelFileName.isNullOrBlank()) {
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = thread.modelFileName,
-                    style = QuantTextStyles.LabelSm.copy(fontSize = 10.sp),
-                    color = QuantEmerald.copy(alpha = 0.85f),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-        }
-        IconButton(
-            onClick = onDelete,
-            modifier = Modifier
-                .size(48.dp)
-                .testTag("delete_thread_${thread.id}")
-        ) {
-            Icon(
-                imageVector = Icons.Outlined.DeleteOutline,
-                contentDescription = "Delete conversation",
-                tint = QuantOutline,
-                modifier = Modifier.size(18.dp)
-            )
         }
     }
 }

@@ -13,9 +13,12 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
@@ -28,6 +31,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -43,15 +47,14 @@ import com.example.ui.components.AppVersionSheet
 import com.example.ui.components.InferenceSettingsSheet
 import com.example.ui.components.MemoryAdmissionBlockedDialog
 import com.example.ui.components.QuantBottomNav
+import com.example.ui.components.QuantNavigationRail
 import com.example.ui.components.QuantTab
 import com.example.ui.screens.ChatDetailScreen
 import com.example.ui.screens.ChatsScreen
+import com.example.ui.screens.ConsoleScreen
 import com.example.ui.screens.ModelsScreen
 import com.example.ui.theme.QuantChatTheme
-import com.example.ui.theme.QuantEmerald
-import com.example.ui.theme.QuantOnSurface
-import com.example.ui.theme.QuantSurface
-import com.example.ui.theme.QuantSurfaceHigh
+import com.example.ui.theme.QuantTheme
 import com.example.ui.viewmodel.PendingExternalNavigation
 import com.example.ui.viewmodel.QuantTerminalViewModel
 import kotlinx.coroutines.launch
@@ -66,8 +69,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+            statusBarStyle = SystemBarStyle.auto(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.auto(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
         )
 
         if (savedInstanceState == null) {
@@ -75,7 +78,8 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            QuantChatTheme {
+            val inferenceSettings by terminalViewModel.inferenceSettings.collectAsStateWithLifecycle()
+            QuantChatTheme(themeMode = inferenceSettings.themeMode) {
                 QuantChatApp(viewModel = terminalViewModel)
             }
         }
@@ -105,6 +109,8 @@ fun QuantChatApp(
     val inferenceSettings by viewModel.inferenceSettings.collectAsStateWithLifecycle()
     val isGenerating by viewModel.isGenerating.collectAsStateWithLifecycle()
     val orchestratorSnapshot by viewModel.orchestratorSnapshot.collectAsStateWithLifecycle()
+    val localServerState by viewModel.localServerState.collectAsStateWithLifecycle()
+    val localServerAccessLogs by viewModel.localServerAccessLogs.collectAsStateWithLifecycle()
     val backgroundServicesStatus by viewModel.backgroundServicesStatus.collectAsStateWithLifecycle()
     val pendingExternalNav by viewModel.pendingExternalNavigation.collectAsStateWithLifecycle()
 
@@ -182,168 +188,236 @@ fun QuantChatApp(
         }
     }
 
-    val showBottomBar = currentRoute in QuantTab.entries.map { it.route }
+    val showTopLevelNav = currentRoute in QuantTab.entries.map { it.route }
+    val colors = MaterialTheme.colorScheme
+    val semantic = QuantTheme.colors
 
-    Scaffold(
-        modifier = Modifier.fillMaxSize(),
-        containerColor = QuantSurface,
-        contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        snackbarHost = {
-            SnackbarHost(hostState = snackbarHostState) { data ->
-                Snackbar(
-                    snackbarData = data,
-                    containerColor = QuantSurfaceHigh,
-                    contentColor = QuantOnSurface,
-                    actionColor = QuantEmerald
-                )
-            }
-        },
-        bottomBar = {
-            if (showBottomBar) {
-                QuantBottomNav(
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val useNavigationRail = showTopLevelNav && maxWidth >= 600.dp
+
+        Row(modifier = Modifier.fillMaxSize()) {
+            if (useNavigationRail) {
+                QuantNavigationRail(
                     currentRoute = currentRoute,
                     onSelectTab = ::navigateToTab
                 )
             }
-        }
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-        ) {
-            NavHost(
-                navController = navController,
-                startDestination = QuantTab.CHATS.route
-            ) {
-                composable(QuantTab.CHATS.route) {
-                    ChatsScreen(
-                        threads = threads,
-                        searchQuery = chatSearchQuery,
-                        runtimeState = runtimeState,
-                        readyLocalFiles = readyLocalFiles,
-                        onSearchQueryChange = viewModel::updateChatSearchQuery,
-                        onOpenThread = { threadId ->
-                            navController.navigate("chat/$threadId")
-                        },
-                        onCreateNewChat = {
-                            scope.launch {
-                                val newId = viewModel.createNewThreadImmediate()
-                                navController.navigate("chat/$newId")
-                            }
-                        },
-                        onDeleteThread = viewModel::deleteThread,
-                        onOpenInferenceSettings = { showSettingsSheet = true },
-                        onOpenVersionInfo = { showVersionSheet = true },
-                        onGoToModels = { navigateToTab(QuantTab.MODELS) }
-                    )
+
+            Scaffold(
+                modifier = Modifier.weight(1f).fillMaxSize(),
+                containerColor = colors.background,
+                contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                snackbarHost = {
+                    SnackbarHost(hostState = snackbarHostState) { data ->
+                        Snackbar(
+                            snackbarData = data,
+                            containerColor = colors.surfaceContainerHigh,
+                            contentColor = colors.onSurface,
+                            actionColor = semantic.emerald
+                        )
+                    }
+                },
+                bottomBar = {
+                    if (showTopLevelNav && !useNavigationRail) {
+                        QuantBottomNav(
+                            currentRoute = currentRoute,
+                            onSelectTab = ::navigateToTab
+                        )
+                    }
                 }
-
-                composable(QuantTab.MODELS.route) {
-                    ModelsScreen(
-                        curatedModels = curatedModels,
-                        selectedTab = selectedModelTab,
-                        searchQuery = modelSearchQuery,
-                        hubSearchState = hubSearchState,
-                        fileInspectionState = fileInspectionState,
-                        activeDownload = activeDownload,
-                        localWeightFiles = localWeightFiles,
-                        runtimeState = runtimeState,
-                        hfAuthState = hfAuthState,
-                        isOnline = isOnline,
-                        isImportingLocalFile = isImportingLocalFile,
-                        npuCapabilities = orchestratorSnapshot.npuCapabilities,
-                        npuCompatibilityReport = orchestratorSnapshot.npuCompatibilityReport,
-                        backgroundServicesStatus = backgroundServicesStatus,
-                        storageSnapshot = storageSnapshot,
-                        mmapLifecycle = orchestratorSnapshot.mmapLifecycle,
-                        pendingDeleteConfirmation = pendingDeleteConfirmation,
-                        onSelectTab = viewModel::selectModelTab,
-                        onSearchQueryChange = viewModel::updateModelSearchQuery,
-                        onSearchHubClick = viewModel::searchHuggingFaceHub,
-                        onInspectModelFiles = viewModel::inspectModelFiles,
-                        onCloseFileInspection = viewModel::closeFileInspection,
-                        onSelectArtifactToDownload = { model, artifact ->
-                            requestNotificationPermissionIfNeeded()
-                            viewModel.startArtifactDownload(model, artifact)
-                        },
-                        onPauseDownload = { viewModel.pauseActiveDownload() },
-                        onResumeDownload = {
-                            requestNotificationPermissionIfNeeded()
-                            viewModel.resumeActiveDownload()
-                        },
-                        onCancelDownload = viewModel::dismissOrCancelDownload,
-                        onSwitchDownloadToMirror = viewModel::switchFailedDownloadToOpenMirror,
-                        onLoadLocalModel = { file ->
-                            requestNotificationPermissionIfNeeded()
-                            viewModel.loadLocalModel(file)
-                        },
-                        onUnloadLocalModel = viewModel::unloadLocalModel,
-                        onOpenChatWithModel = {
-                            scope.launch {
-                                val targetId = threads.firstOrNull()?.id ?: viewModel.createNewThreadImmediate()
-                                navController.navigate("chat/$targetId")
-                            }
-                        },
-                        onImportLocalGgufUri = viewModel::importLocalGguf,
-                        onResumeLocalPartial = { file ->
-                            requestNotificationPermissionIfNeeded()
-                            viewModel.resumeLocalPartialFile(file)
-                        },
-                        onVerifyLocalFile = viewModel::verifyLocalWeightFile,
-                        onDeleteLocalFile = viewModel::deleteLocalFile,
-                        onConfirmUnloadAndDelete = viewModel::confirmUnloadAndDeleteFile,
-                        onDismissDeleteConfirmation = viewModel::dismissDeleteConfirmation,
-                        onSaveHfToken = viewModel::saveHfToken
-                    )
-                }
-
-                composable(
-                    route = ROUTE_CHAT_DETAIL,
-                    arguments = listOf(navArgument("threadId") { type = NavType.StringType })
-                ) { entry ->
-                    val threadId = entry.arguments?.getString("threadId") ?: return@composable
-                    val thread = threads.find { it.id == threadId } ?: ChatThread(
-                        id = threadId,
-                        title = "New Chat",
-                        preview = "",
-                        modelFileName = null,
-                        updatedAtMs = System.currentTimeMillis(),
-                        timestampLabel = ""
-                    )
-                    val messages = messagesByThread[threadId].orEmpty()
-
-                    ChatDetailScreen(
-                        thread = thread,
-                        messages = messages,
-                        streamingMessage = streamingMessage,
-                        runtimeState = runtimeState,
-                        readyLocalFiles = readyLocalFiles,
-                        inferenceSettings = inferenceSettings,
-                        isGenerating = isGenerating,
-                        orchestratorSnapshot = orchestratorSnapshot,
-                        initialDraftText = activeDraftText,
-                        onDraftConsumed = { activeDraftText = null },
-                        onBack = { navController.popBackStack() },
-                        onLoadLocalModel = viewModel::loadLocalModel,
-                        onUnloadLocalModel = viewModel::unloadLocalModel,
-                        onClearMessages = { viewModel.clearThreadMessages(threadId) },
-                        onOpenInferenceSettings = { showSettingsSheet = true },
-                        onGoToModels = {
-                            navController.popBackStack()
-                            navigateToTab(QuantTab.MODELS)
-                        },
-                        onSelectScheduleMode = viewModel::selectScheduleMode,
-                        onToggleAutoThermal = viewModel::toggleAutoThermalDownshift,
-                        onSelectAcceleratorPreference = viewModel::selectAcceleratorPreference,
-                        onSendMessage = { text -> viewModel.sendChatMessage(threadId, text) },
-                        onStopGeneration = viewModel::stopGeneration,
-                        onCopiedMessage = {
-                            scope.launch {
-                                snackbarHostState.showSnackbar("Copied response to clipboard.")
-                            }
+            ) { innerPadding ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                ) {
+                    NavHost(
+                        navController = navController,
+                        startDestination = QuantTab.CHATS.route
+                    ) {
+                        composable(QuantTab.CHATS.route) {
+                            ChatsScreen(
+                                threads = threads,
+                                searchQuery = chatSearchQuery,
+                                runtimeState = runtimeState,
+                                readyLocalFiles = readyLocalFiles,
+                                onSearchQueryChange = viewModel::updateChatSearchQuery,
+                                onOpenThread = { threadId ->
+                                    navController.navigate("chat/$threadId")
+                                },
+                                onCreateNewChat = {
+                                    scope.launch {
+                                        val newId = viewModel.createNewThreadImmediate()
+                                        navController.navigate("chat/$newId")
+                                    }
+                                },
+                                onDeleteThread = viewModel::deleteThread,
+                                onOpenInferenceSettings = { showSettingsSheet = true },
+                                onOpenVersionInfo = { showVersionSheet = true },
+                                onGoToModels = { navigateToTab(QuantTab.MODELS) }
+                            )
                         }
-                    )
+
+                        composable(QuantTab.MODELS.route) {
+                            ModelsScreen(
+                                curatedModels = curatedModels,
+                                selectedTab = selectedModelTab,
+                                searchQuery = modelSearchQuery,
+                                hubSearchState = hubSearchState,
+                                fileInspectionState = fileInspectionState,
+                                activeDownload = activeDownload,
+                                localWeightFiles = localWeightFiles,
+                                runtimeState = runtimeState,
+                                hfAuthState = hfAuthState,
+                                isOnline = isOnline,
+                                isImportingLocalFile = isImportingLocalFile,
+                                npuCapabilities = orchestratorSnapshot.npuCapabilities,
+                                npuCompatibilityReport = orchestratorSnapshot.npuCompatibilityReport,
+                                backgroundServicesStatus = backgroundServicesStatus,
+                                storageSnapshot = storageSnapshot,
+                                mmapLifecycle = orchestratorSnapshot.mmapLifecycle,
+                                pendingDeleteConfirmation = pendingDeleteConfirmation,
+                                onSelectTab = viewModel::selectModelTab,
+                                onSearchQueryChange = viewModel::updateModelSearchQuery,
+                                onSearchHubClick = viewModel::searchHuggingFaceHub,
+                                onInspectModelFiles = viewModel::inspectModelFiles,
+                                onCloseFileInspection = viewModel::closeFileInspection,
+                                onSelectArtifactToDownload = { model, artifact ->
+                                    requestNotificationPermissionIfNeeded()
+                                    viewModel.startArtifactDownload(model, artifact)
+                                },
+                                onPauseDownload = { viewModel.pauseActiveDownload() },
+                                onResumeDownload = {
+                                    requestNotificationPermissionIfNeeded()
+                                    viewModel.resumeActiveDownload()
+                                },
+                                onCancelDownload = viewModel::dismissOrCancelDownload,
+                                onSwitchDownloadToMirror = viewModel::switchFailedDownloadToOpenMirror,
+                                onLoadLocalModel = { file ->
+                                    requestNotificationPermissionIfNeeded()
+                                    viewModel.loadLocalModel(file)
+                                },
+                                onUnloadLocalModel = viewModel::unloadLocalModel,
+                                onOpenChatWithModel = {
+                                    scope.launch {
+                                        val targetId = threads.firstOrNull()?.id ?: viewModel.createNewThreadImmediate()
+                                        navController.navigate("chat/$targetId")
+                                    }
+                                },
+                                onImportLocalGgufUri = viewModel::importLocalGguf,
+                                onResumeLocalPartial = { file ->
+                                    requestNotificationPermissionIfNeeded()
+                                    viewModel.resumeLocalPartialFile(file)
+                                },
+                                onVerifyLocalFile = viewModel::verifyLocalWeightFile,
+                                onDeleteLocalFile = viewModel::deleteLocalFile,
+                                onConfirmUnloadAndDelete = viewModel::confirmUnloadAndDeleteFile,
+                                onDismissDeleteConfirmation = viewModel::dismissDeleteConfirmation,
+                                onSaveHfToken = viewModel::saveHfToken
+                            )
+                        }
+
+                        composable(QuantTab.CONSOLE.route) {
+                            ConsoleScreen(
+                                currentSettings = inferenceSettings,
+                                orchestratorSnapshot = orchestratorSnapshot,
+                                backgroundServicesStatus = backgroundServicesStatus,
+                                localServerState = localServerState,
+                                localServerAccessLogs = localServerAccessLogs,
+                                isModelReady = runtimeState is LocalRuntimeState.Ready,
+                                isGenerating = isGenerating,
+                                onRefreshDiagnostics = viewModel::refreshHardwareDiagnostics,
+                                onSelectThemeMode = viewModel::selectThemeMode,
+                                onSelectAcceleratorPreference = viewModel::selectAcceleratorPreference,
+                                onSelectScheduleMode = viewModel::selectScheduleMode,
+                                onToggleAutoThermal = viewModel::toggleAutoThermalDownshift,
+                                onUpdateSettings = viewModel::updateInferenceSettings,
+                                onToggleLocalHttpServer = { enabled ->
+                                    if (enabled) requestNotificationPermissionIfNeeded()
+                                    viewModel.toggleLocalHttpServer(enabled)
+                                },
+                                onStartLocalHttpServerOnPort = { port ->
+                                    requestNotificationPermissionIfNeeded()
+                                    viewModel.startLocalHttpServer(port)
+                                },
+                                onApplyLocalServerConfig = viewModel::updateLocalServerConfig,
+                                onCheckLanPreflight = viewModel::resolveLanPreflight,
+                                onRotateLocalServerToken = viewModel::rotateLocalServerToken,
+                                onClearLocalServerAccessLogs = viewModel::clearLocalServerAccessLogs,
+                                onCopyLocalApiText = { label, _ ->
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar("Copied $label to clipboard.")
+                                    }
+                                },
+                                onRunBenchmark = viewModel::runHardwareBenchmark,
+                                onCancelBenchmark = viewModel::cancelHardwareBenchmark,
+                                onCalibrateThreads = viewModel::calibrateOptimalThreads,
+                                onCancelCalibration = viewModel::cancelCalibration,
+                                onRunVulkanSelfTest = viewModel::runVulkanSelfTest,
+                                onRunNpuProbe = viewModel::runNpuProbe,
+                                onRunMaintenanceNow = viewModel::runMaintenanceNow,
+                                onRequestNotificationsPermission = {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                    }
+                                },
+                                onRunTokenizerRoundTrip = viewModel::runTokenizeRoundTrip,
+                                onRunEmbeddingTest = viewModel::generateEmbedding,
+                                onRunContextBreakdown = viewModel::probeContextTokenBreakdown,
+                                onOpenVersionInfo = { showVersionSheet = true }
+                            )
+                        }
+
+                        composable(
+                            route = ROUTE_CHAT_DETAIL,
+                            arguments = listOf(navArgument("threadId") { type = NavType.StringType })
+                        ) { entry ->
+                            val threadId = entry.arguments?.getString("threadId") ?: return@composable
+                            val thread = threads.find { it.id == threadId } ?: ChatThread(
+                                id = threadId,
+                                title = "New Chat",
+                                preview = "",
+                                modelFileName = null,
+                                updatedAtMs = System.currentTimeMillis(),
+                                timestampLabel = ""
+                            )
+                            val messages = messagesByThread[threadId].orEmpty()
+
+                            ChatDetailScreen(
+                                thread = thread,
+                                messages = messages,
+                                streamingMessage = streamingMessage,
+                                runtimeState = runtimeState,
+                                readyLocalFiles = readyLocalFiles,
+                                inferenceSettings = inferenceSettings,
+                                isGenerating = isGenerating,
+                                orchestratorSnapshot = orchestratorSnapshot,
+                                initialDraftText = activeDraftText,
+                                onDraftConsumed = { activeDraftText = null },
+                                onBack = { navController.popBackStack() },
+                                onLoadLocalModel = viewModel::loadLocalModel,
+                                onUnloadLocalModel = viewModel::unloadLocalModel,
+                                onClearMessages = { viewModel.clearThreadMessages(threadId) },
+                                onResetKvCache = { viewModel.resetThreadKvCache(threadId) },
+                                onDismissSessionNotice = { viewModel.dismissSessionInvalidationNotice(threadId) },
+                                onOpenInferenceSettings = { showSettingsSheet = true },
+                                onGoToModels = {
+                                    navController.popBackStack()
+                                    navigateToTab(QuantTab.MODELS)
+                                },
+                                onSelectScheduleMode = viewModel::selectScheduleMode,
+                                onToggleAutoThermal = viewModel::toggleAutoThermalDownshift,
+                                onSelectAcceleratorPreference = viewModel::selectAcceleratorPreference,
+                                onSendMessage = { text -> viewModel.sendChatMessage(threadId, text) },
+                                onStopGeneration = viewModel::stopGeneration,
+                                onCopiedMessage = {
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar("Copied response to clipboard.")
+                                    }
+                                }
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -352,21 +426,8 @@ fun QuantChatApp(
     if (showSettingsSheet) {
         InferenceSettingsSheet(
             currentSettings = inferenceSettings,
-            orchestratorSnapshot = orchestratorSnapshot,
-            backgroundServicesStatus = backgroundServicesStatus,
-            isModelReady = runtimeState is LocalRuntimeState.Ready,
-            onRefreshDiagnostics = viewModel::refreshHardwareDiagnostics,
-            onRunBenchmark = viewModel::runHardwareBenchmark,
-            onCalibrateThreads = viewModel::calibrateOptimalThreads,
-            onCancelCalibration = viewModel::cancelCalibration,
-            onRunVulkanSelfTest = viewModel::runVulkanSelfTest,
-            onRunNpuProbe = viewModel::runNpuProbe,
-            onRunMaintenanceNow = viewModel::runMaintenanceNow,
-            onRequestNotificationsPermission = {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                }
-            },
+            onSelectThemeMode = viewModel::selectThemeMode,
+            onOpenConsole = { navigateToTab(QuantTab.CONSOLE) },
             onDismiss = { showSettingsSheet = false },
             onApply = viewModel::updateInferenceSettings,
             onOpenVersionInfo = { showVersionSheet = true }

@@ -7,6 +7,7 @@ import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.util.Log
 import com.quantchat.engine.core.AcceleratorBackendType
+import com.quantchat.engine.core.BenchmarkMeasurementMode
 import com.quantchat.engine.core.BenchmarkResult
 import com.quantchat.engine.core.ChatTurn
 import com.quantchat.engine.core.EngineCapabilities
@@ -21,9 +22,11 @@ import com.quantchat.engine.core.InferenceBackend
 import com.quantchat.engine.core.InferenceThreadPriority
 import com.quantchat.engine.core.MmapLeaseHandle
 import com.quantchat.engine.core.MmapLifecycleRegistry
+import com.quantchat.engine.core.ModelCapabilityRole
 import com.quantchat.engine.core.ModelConfig
 import com.quantchat.engine.core.ModelId
 import com.quantchat.engine.core.PromptTemplateFormatter
+import com.quantchat.engine.core.RuntimeCapabilities
 import com.quantchat.engine.core.SessionId
 import com.quantchat.engine.core.SessionSaveResult
 import kotlinx.coroutines.CancellationException
@@ -35,6 +38,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -49,7 +53,7 @@ class LlamaCppBackend(
     contentResolver: ContentResolver
 ) : InferenceBackend {
 
-    private val llama = LlamaAndroid(contentResolver)
+    private val llama: LlamaAndroid by lazy { LlamaAndroid(contentResolver) }
     private val engineMutex = Mutex()
     private val tokenLock = Any()
 
@@ -72,6 +76,31 @@ class LlamaCppBackend(
         gpuUnavailableReason = "llamacpp-kotlin:0.4.0 bundles CPU-only binaries (n_gpu_layers=0).",
         npuUnavailableReason = "No NNAPI / Hexagon NPU delegate in llamacpp-kotlin:0.4.0."
     )
+
+    override val runtimeCapabilities: RuntimeCapabilities
+        get() {
+            val ctxId = activeContextId
+            val cfg = activeModelConfig
+            if (ctxId == null || cfg == null) {
+                return RuntimeCapabilities.UNLOADED_DEFAULT
+            }
+            val effectiveRole = activeModelDetails?.modelRole
+                ?.takeIf { it != ModelCapabilityRole.UNKNOWN }
+                ?: cfg.modelRole
+            val isDedicatedEmbedding = effectiveRole == ModelCapabilityRole.DEDICATED_EMBEDDING
+            val embeddingsEnabled = isDedicatedEmbedding || cfg.enableEmbedding
+            return RuntimeCapabilities(
+                chat = !isDedicatedEmbedding,
+                streaming = !isDedicatedEmbedding,
+                sessionPersistence = !isDedicatedEmbedding,
+                tokenization = true,
+                embeddings = embeddingsEnabled,
+                benchmarking = !isDedicatedEmbedding,
+                localHttpServer = false,
+                gpuOffload = activeModelDetails?.gpuActive == true,
+                npuOffload = false
+            )
+        }
 
     private val _lifecycleState = MutableStateFlow<EngineLifecycleState>(
         EngineLifecycleState.Uninitialized
@@ -174,6 +203,8 @@ class LlamaCppBackend(
                 val fd = pfd.detachFd()
                 MmapLifecycleRegistry.markPfdDetachedToNative(lease)
 
+                val effectiveEmbedding = model.enableEmbedding ||
+                    model.modelRole == ModelCapabilityRole.DEDICATED_EMBEDDING
                 val engineParams = mapOf<String, Any>(
                     "model" to model.fileUri,
                     "model_fd" to fd,
@@ -183,7 +214,7 @@ class LlamaCppBackend(
                     "n_gpu_layers" to 0,
                     "use_mmap" to effectiveMmap,
                     "use_mlock" to (model.useMlock || engineConfig.enableMlock),
-                    "embedding" to model.enableEmbedding
+                    "embedding" to effectiveEmbedding
                 )
 
                 val result = try {
@@ -223,9 +254,12 @@ class LlamaCppBackend(
                     throw err
                 }
 
-                val details = parseModelDetails(result)
+                val details = parseModelDetails(result, model)
                 activeContextId = ctxId
-                activeModelConfig = model
+                activeModelConfig = model.copy(
+                    enableEmbedding = effectiveEmbedding || details.modelRole == ModelCapabilityRole.DEDICATED_EMBEDDING,
+                    modelRole = details.modelRole.takeIf { it != ModelCapabilityRole.UNKNOWN } ?: model.modelRole
+                )
                 activeModelDetails = details
                 activeSessionId = null
                 activeMmapLease = lease
@@ -266,6 +300,9 @@ class LlamaCppBackend(
         val job = launch(Dispatchers.IO) {
             try {
                 val completionResult = engineMutex.withLock {
+                    if (stopRequested) {
+                        return@withLock null
+                    }
                     val ctxId = activeContextId
                     val modelCfg = activeModelConfig
                     if (ctxId == null || modelCfg == null || modelCfg.modelId != request.modelId) {
@@ -279,18 +316,22 @@ class LlamaCppBackend(
                         tokensEmitted = 0
                     )
 
-                    val turns = PromptTemplateFormatter.buildTurns(
-                        systemPrompt = request.systemPrompt,
-                        history = request.history,
-                        userPrompt = request.userPrompt
-                    )
-                    val formattedPrompt = formatChatInternal(ctxId, turns, "")
-                        ?: PromptTemplateFormatter.formatFallback(
-                            modelFamilyHint = request.modelFamilyHint,
+                    val formattedPrompt = if (request.useRawPrompt) {
+                        request.userPrompt
+                    } else {
+                        val turns = PromptTemplateFormatter.buildTurns(
                             systemPrompt = request.systemPrompt,
                             history = request.history,
                             userPrompt = request.userPrompt
                         )
+                        formatChatInternal(ctxId, turns, "")
+                            ?: PromptTemplateFormatter.formatFallback(
+                                modelFamilyHint = request.modelFamilyHint,
+                                systemPrompt = request.systemPrompt,
+                                history = request.history,
+                                userPrompt = request.userPrompt
+                            )
+                    }
 
                     val effectiveThreads = (request.threadsOverride ?: modelCfg.threads).coerceIn(1, 16)
                     val completionParams = mapOf<String, Any>(
@@ -409,11 +450,22 @@ class LlamaCppBackend(
         prefillTokens: Int,
         decodeTokens: Int
     ): BenchmarkResult = withContext(Dispatchers.IO) {
+        stopRequested = false
         engineMutex.withLock {
+            if (stopRequested || !isActive) {
+                throw EngineError.Cancelled("Benchmark cancelled before execution.")
+            }
             val ctxId = activeContextId
             val modelCfg = activeModelConfig
             if (ctxId == null || modelCfg == null) {
                 throw EngineError.BackendInitFailed("Load a GGUF model before running hardware benchmark.")
+            }
+            if (!runtimeCapabilities.benchmarking) {
+                val effectiveRole = activeModelDetails?.modelRole ?: modelCfg.modelRole
+                throw EngineError.UnsupportedCapability(
+                    "benchmarking",
+                    "Benchmarking is disabled for ${effectiveRole.label} models."
+                )
             }
             val effectiveThreads = threads.coerceIn(1, 16)
             _lifecycleState.value = EngineLifecycleState.Benchmarking(modelCfg.modelId)
@@ -448,6 +500,10 @@ class LlamaCppBackend(
                 val endMs = System.currentTimeMillis()
                 activeTokenSink = null
 
+                if (stopRequested || !isActive) {
+                    throw EngineError.Cancelled("Benchmark cancelled.")
+                }
+
                 val actualPrefillTokens = runCatching { tokenizeInternal(ctxId, syntheticPrompt).size }
                     .getOrDefault(prefillTokens)
                     .coerceAtLeast(1)
@@ -476,7 +532,10 @@ class LlamaCppBackend(
                     decodeTokens = actualDecodeTokens,
                     elapsedMs = totalMs,
                     isNativeBench = false,
-                    notes = "Measured real completion (${effectiveThreads}T CPU)"
+                    notes = "Segmented Prefill/Decode timing (${effectiveThreads}T CPU)",
+                    measurementMode = BenchmarkMeasurementMode.SEGMENTED_INFERENCE,
+                    prefillElapsedMs = prefillMs,
+                    decodeElapsedMs = decodeMs
                 )
             } finally {
                 if (prevPriority != null) {
@@ -514,12 +573,14 @@ class LlamaCppBackend(
     }
 
     override suspend fun detokenize(tokens: IntArray): String = withContext(Dispatchers.IO) {
+        if (tokens.isEmpty()) return@withContext ""
         engineMutex.withLock {
             val ctxId = activeContextId
                 ?: throw EngineError.BackendInitFailed("No active model context for detokenize.")
             runCatching {
                 llama.detokenize(ctxId, tokens.toList()).firstOrNull().orEmpty()
             }.getOrElse { e ->
+                if (e is EngineError) throw e
                 throw EngineError.GenerationFailed("detokenize failed", e)
             }
         }
@@ -530,13 +591,14 @@ class LlamaCppBackend(
             val ctxId = activeContextId
                 ?: throw EngineError.BackendInitFailed("No active model context for embedding.")
             val cfg = activeModelConfig
-            if (cfg?.enableEmbedding != true) {
+            val effectiveRole = activeModelDetails?.modelRole ?: cfg?.modelRole ?: ModelCapabilityRole.UNKNOWN
+            if (!runtimeCapabilities.embeddings) {
                 throw EngineError.UnsupportedCapability(
-                    "Embedding",
-                    "Current context was loaded with embedding=false."
+                    "embeddings",
+                    "Active model (${effectiveRole.label}) does not enable embeddings. Load a dedicated embedding GGUF model."
                 )
             }
-            runCatching {
+            val vector = try {
                 val map = llama.embedding(ctxId, text).firstOrNull()
                 val raw = map?.get("embedding") ?: map?.values?.firstOrNull {
                     it is FloatArray || it is DoubleArray || it is List<*>
@@ -547,9 +609,20 @@ class LlamaCppBackend(
                     is List<*> -> raw.mapNotNull { (it as? Number)?.toFloat() }.toFloatArray()
                     else -> floatArrayOf()
                 }
-            }.getOrElse { e ->
+            } catch (e: EngineError) {
+                throw e
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
                 throw EngineError.GenerationFailed("embedding failed", e)
             }
+            if (vector.isEmpty()) {
+                throw EngineError.UnsupportedCapability(
+                    "embeddings",
+                    "Native llama.cpp returned an empty embedding vector for ${cfg?.displayName ?: "model"}."
+                )
+            }
+            vector
         }
     }
 
@@ -564,11 +637,24 @@ class LlamaCppBackend(
             try {
                 val rawResult: Any? = llama.saveSession(ctxId, path, maxTokens)
                 val collected = if (rawResult is Flow<*>) rawResult.firstOrNull() else rawResult
-                val savedTokens = ((collected as? Map<*, *>)?.get("tokens_saved") as? Number)?.toInt()
-                    ?: maxTokens
+                val map = collected as? Map<*, *>
+                val savedTokens = ((map?.get("tokens_saved") ?: map?.get("n_tokens") ?: map?.get("count")) as? Number)
+                    ?.toInt()
+                    ?.coerceIn(0, maxTokens.coerceAtLeast(0))
+                    ?: maxTokens.coerceAtLeast(0)
                 activeSessionId = sessionId
+                activeModelConfig?.let { modelCfg ->
+                    _lifecycleState.value = EngineLifecycleState.Ready(
+                        modelId = modelCfg.modelId,
+                        contextId = ctxId,
+                        config = modelCfg,
+                        activeSessionId = sessionId,
+                        modelDetails = activeModelDetails
+                    )
+                }
                 SessionSaveResult(sessionId = sessionId, path = path, tokensSaved = savedTokens)
             } catch (e: Exception) {
+                if (e is EngineError) throw e
                 throw EngineError.SessionCorrupted(sessionId, e.localizedMessage ?: "saveSession failed", e)
             }
         }
@@ -653,6 +739,7 @@ class LlamaCppBackend(
         activeSessionId = null
         activeTokenSink = null
         activeMmapLease = null
+        stopRequested = false
         if (ctxId != null) {
             runCatching {
                 llama.stopCompletion(ctxId)
@@ -664,7 +751,7 @@ class LlamaCppBackend(
         _lifecycleState.value = EngineLifecycleState.Initialized(versionInfo, capabilities)
     }
 
-    private fun parseModelDetails(result: Map<String, Any>): EngineModelDetails {
+    private fun parseModelDetails(result: Map<String, Any>, config: ModelConfig): EngineModelDetails {
         val gpuActive = result["gpu"] as? Boolean ?: false
         val reasonNoGpu = result["reasonNoGPU"] as? String
         val rawMap = mutableMapOf<String, String>()
@@ -685,6 +772,25 @@ class LlamaCppBackend(
         val params = (modelObj?.get("nParams") as? Number)?.toLong()
         val ctxLen = (rawMap["$arch.context_length"]?.toIntOrNull())
         val embLen = (rawMap["$arch.embedding_length"]?.toIntOrNull())
+        val poolingType = rawMap["$arch.pooling_type"]?.toIntOrNull()
+            ?: rawMap["pooling_type"]?.toIntOrNull()
+        val generalType = rawMap["general.type"]?.lowercase(Locale.US)
+        val hasTemplate = !rawMap["tokenizer.chat_template"].isNullOrBlank() ||
+            (modelObj?.get("isChatSupported") as? Boolean == true)
+        val archLower = arch?.lowercase(Locale.US).orEmpty()
+        val detectedRole = when {
+            generalType == "embedding" || generalType == "encoder" || generalType == "reranker" ->
+                ModelCapabilityRole.DEDICATED_EMBEDDING
+            archLower in setOf("bert", "nomic-bert", "nomic-bert-moe", "neo-bert", "jina-bert-v2", "roberta", "xlm-roberta", "t5encoder", "bge", "modernbert") ->
+                ModelCapabilityRole.DEDICATED_EMBEDDING
+            poolingType != null && poolingType > 0 ->
+                ModelCapabilityRole.DEDICATED_EMBEDDING
+            config.modelRole != ModelCapabilityRole.UNKNOWN ->
+                config.modelRole
+            hasTemplate || archLower.isNotBlank() ->
+                ModelCapabilityRole.GENERATIVE_CHAT
+            else -> ModelCapabilityRole.UNKNOWN
+        }
         return EngineModelDetails(
             architecture = arch,
             description = desc,
@@ -693,7 +799,10 @@ class LlamaCppBackend(
             embeddingSize = embLen,
             gpuActive = gpuActive,
             gpuFallbackReason = reasonNoGpu,
-            rawMetadata = rawMap
+            rawMetadata = rawMap,
+            modelRole = detectedRole,
+            poolingType = poolingType,
+            hasChatTemplate = hasTemplate
         )
     }
 }

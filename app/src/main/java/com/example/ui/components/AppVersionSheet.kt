@@ -17,6 +17,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -27,30 +28,23 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.AppReleaseInfo
-import com.example.ui.theme.QuantEmerald
-import com.example.ui.theme.QuantEmeraldContainer
-import com.example.ui.theme.QuantOnEmerald
-import com.example.ui.theme.QuantOnEmeraldContainer
-import com.example.ui.theme.QuantOnSurface
-import com.example.ui.theme.QuantOnSurfaceVariant
-import com.example.ui.theme.QuantOutline
-import com.example.ui.theme.QuantSurfaceContainer
-import com.example.ui.theme.QuantSurfaceHigh
-import com.example.ui.theme.QuantSurfaceLow
-import com.example.ui.theme.QuantSurfaceLowest
 import com.example.ui.theme.QuantTextStyles
+import com.example.ui.theme.QuantTheme
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AppVersionSheet(
     onDismiss: () -> Unit
 ) {
+    val colors = MaterialTheme.colorScheme
+    val semantic = QuantTheme.colors
     val primaryAbi = Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown"
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        containerColor = QuantSurfaceLow,
-        contentColor = QuantOnSurface
+        containerColor = colors.surfaceContainerLow,
+        contentColor = colors.onSurface,
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
     ) {
         Column(
             modifier = Modifier
@@ -68,33 +62,33 @@ fun AppVersionSheet(
                 Column {
                     Text(
                         text = "QUANTCHAT RELEASE BUILD",
-                        style = QuantTextStyles.LabelSm,
-                        color = QuantEmerald
+                        style = QuantTextStyles.LabelSm.copy(fontWeight = FontWeight.SemiBold),
+                        color = semantic.emerald
                     )
                     Text(
                         text = "Version ${AppReleaseInfo.versionName} (Build ${AppReleaseInfo.versionCode})",
                         style = QuantTextStyles.HeadlineMd,
-                        color = QuantOnSurface
+                        color = colors.onSurface
                     )
                 }
                 Text(
                     text = AppReleaseInfo.buildType.uppercase(),
                     style = QuantTextStyles.LabelSm.copy(fontWeight = FontWeight.SemiBold),
-                    color = QuantOnEmerald,
+                    color = semantic.onEmerald,
                     modifier = Modifier
-                        .clip(RoundedCornerShape(4.dp))
-                        .background(QuantEmerald)
-                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(semantic.emerald)
+                        .padding(horizontal = 10.dp, vertical = 5.dp)
                 )
             }
 
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(QuantSurfaceLowest)
-                    .border(1.dp, QuantSurfaceHigh, RoundedCornerShape(6.dp))
-                    .padding(12.dp),
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(colors.surfaceContainer)
+                    .border(1.dp, colors.outlineVariant.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+                    .padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 BuildMetaRow(label = "Commit", value = AppReleaseInfo.gitSha)
@@ -106,17 +100,17 @@ fun AppVersionSheet(
             Text(
                 text = "ITERATION CHANGELOG",
                 style = QuantTextStyles.LabelSm,
-                color = QuantOutline
+                color = colors.onSurfaceVariant
             )
 
             AppReleaseInfo.changelog.forEach { entry ->
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(QuantSurfaceContainer)
-                        .border(1.dp, QuantSurfaceHigh, RoundedCornerShape(6.dp))
-                        .padding(12.dp),
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(colors.surfaceContainer)
+                        .border(1.dp, colors.outlineVariant.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+                        .padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Row(
@@ -127,7 +121,7 @@ fun AppVersionSheet(
                         Text(
                             text = "${entry.version} · Build ${entry.buildNumber}",
                             style = QuantTextStyles.LabelLg.copy(fontWeight = FontWeight.SemiBold),
-                            color = QuantOnSurface
+                            color = colors.onSurface
                         )
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -136,24 +130,25 @@ fun AppVersionSheet(
                             Text(
                                 text = entry.date,
                                 style = QuantTextStyles.LabelSm,
-                                color = QuantOutline
+                                color = colors.onSurfaceVariant
                             )
                             Text(
                                 text = entry.badge,
-                                style = QuantTextStyles.LabelSm,
-                                color = if (entry.badge == "CURRENT") QuantEmerald else QuantOnSurfaceVariant,
+                                style = QuantTextStyles.LabelSm.copy(fontWeight = FontWeight.SemiBold),
+                                color = if (entry.badge == "CURRENT") semantic.onEmeraldContainer else colors.onSurfaceVariant,
                                 modifier = Modifier
-                                    .background(QuantSurfaceLowest, RoundedCornerShape(3.dp))
-                                    .padding(horizontal = 5.dp, vertical = 2.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(if (entry.badge == "CURRENT") semantic.emeraldContainer else colors.surfaceContainerHigh)
+                                    .padding(horizontal = 8.dp, vertical = 2.dp)
                             )
                         }
                     }
-                    HorizontalDivider(color = QuantSurfaceHigh, thickness = 0.8.dp)
+                    HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.45f), thickness = 0.8.dp)
                     entry.highlights.forEach { bullet ->
                         Text(
                             text = "• $bullet",
                             style = QuantTextStyles.BodySm,
-                            color = QuantOnSurfaceVariant
+                            color = colors.onSurfaceVariant
                         )
                     }
                 }
@@ -167,10 +162,10 @@ fun AppVersionSheet(
                     .fillMaxWidth()
                     .height(48.dp)
                     .testTag("close_version_sheet_button"),
-                shape = RoundedCornerShape(6.dp),
+                shape = RoundedCornerShape(16.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = QuantEmeraldContainer,
-                    contentColor = QuantOnEmeraldContainer
+                    containerColor = semantic.emerald,
+                    contentColor = semantic.onEmerald
                 )
             ) {
                 Text(
@@ -184,6 +179,7 @@ fun AppVersionSheet(
 
 @Composable
 private fun BuildMetaRow(label: String, value: String) {
+    val colors = MaterialTheme.colorScheme
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -192,12 +188,12 @@ private fun BuildMetaRow(label: String, value: String) {
         Text(
             text = label,
             style = QuantTextStyles.LabelSm,
-            color = QuantOutline
+            color = colors.onSurfaceVariant
         )
         Text(
             text = value,
             style = QuantTextStyles.DataTabular,
-            color = QuantOnSurface
+            color = colors.onSurface
         )
     }
 }

@@ -9,42 +9,35 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import com.example.ui.theme.QuantEmerald
-import com.example.ui.theme.QuantOnSurface
-import com.example.ui.theme.QuantOnSurfaceVariant
-import com.example.ui.theme.QuantOutline
-import com.example.ui.theme.QuantRose
-import com.example.ui.theme.QuantRoseContainer
-import com.example.ui.theme.QuantSurfaceContainer
-import com.example.ui.theme.QuantSurfaceHigh
-import com.example.ui.theme.QuantSurfaceLowest
 import com.example.ui.theme.QuantTextStyles
+import com.example.ui.theme.QuantTheme
 import com.quantchat.engine.core.DeviceCapabilities
 import com.quantchat.engine.core.ThermalInferenceAction
 import com.quantchat.hardware.ThermalSeverity
 import com.quantchat.resource.ThermalRuntimeActionState
 import java.util.Locale
 
-private val ThermalAmber = Color(0xFFF59E0B)
-
 @Composable
 fun ThermalStatusMatrixCard(
     thermalState: ThermalRuntimeActionState,
     modifier: Modifier = Modifier
 ) {
+    val colors = MaterialTheme.colorScheme
+    val semantic = QuantTheme.colors
+
     val accent = when (thermalState.severity) {
-        ThermalSeverity.CRITICAL, ThermalSeverity.SEVERE -> QuantRose
-        ThermalSeverity.MODERATE -> ThermalAmber
-        ThermalSeverity.NOMINAL, ThermalSeverity.LIGHT, ThermalSeverity.UNAVAILABLE -> QuantEmerald
+        ThermalSeverity.CRITICAL, ThermalSeverity.SEVERE -> semantic.rose
+        ThermalSeverity.MODERATE -> semantic.amber
+        ThermalSeverity.NOMINAL, ThermalSeverity.LIGHT, ThermalSeverity.UNAVAILABLE -> semantic.emerald
     }
 
     val tierRows = listOf(
@@ -73,12 +66,12 @@ fun ThermalStatusMatrixCard(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(4.dp))
-            .background(QuantSurfaceContainer)
-            .border(0.8.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(4.dp))
-            .padding(horizontal = 9.dp, vertical = 7.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(colors.surfaceContainer)
+            .border(1.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+            .padding(14.dp)
             .testTag("thermal_governance_card"),
-        verticalArrangement = Arrangement.spacedBy(5.dp)
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -101,11 +94,11 @@ fun ThermalStatusMatrixCard(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text(text = "Active Action", style = QuantTextStyles.LabelSm, color = QuantOutline)
+            Text(text = "Active Action", style = QuantTextStyles.LabelSm, color = colors.onSurfaceVariant)
             Text(
                 text = "${thermalState.action.title} · ${thermalState.threadCap}T · GPU ${(thermalState.gpuLoadScaleFactor * 100).toInt()}%",
                 style = QuantTextStyles.DataTabular,
-                color = QuantOnSurface
+                color = colors.onSurface
             )
         }
 
@@ -119,7 +112,7 @@ fun ThermalStatusMatrixCard(
             Text(
                 text = detail,
                 style = QuantTextStyles.LabelSm,
-                color = QuantRose
+                color = semantic.rose
             )
         }
 
@@ -127,20 +120,20 @@ fun ThermalStatusMatrixCard(
             Text(
                 text = String.format(Locale.US, "PowerManager 10s thermal headroom: %.2f", headroom),
                 style = QuantTextStyles.LabelSm,
-                color = QuantOutline
+                color = colors.onSurfaceVariant
             )
         }
 
-        HorizontalDivider(color = QuantSurfaceHigh, thickness = 0.6.dp)
+        HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.45f), thickness = 0.6.dp)
 
-        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             tierRows.forEach { (tierLabel, behavior, isCurrent) ->
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(3.dp))
-                        .background(if (isCurrent) accent.copy(alpha = 0.14f) else QuantSurfaceLowest)
-                        .padding(horizontal = 6.dp, vertical = 3.dp),
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (isCurrent) accent.copy(alpha = 0.16f) else colors.surfaceContainerHigh)
+                        .padding(horizontal = 9.dp, vertical = 5.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -149,12 +142,12 @@ fun ThermalStatusMatrixCard(
                         style = QuantTextStyles.LabelSm.copy(
                             fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal
                         ),
-                        color = if (isCurrent) accent else QuantOnSurfaceVariant
+                        color = if (isCurrent) accent else colors.onSurfaceVariant
                     )
                     Text(
                         text = behavior,
                         style = QuantTextStyles.LabelSm,
-                        color = if (isCurrent) QuantOnSurface else QuantOutline
+                        color = if (isCurrent) colors.onSurface else colors.onSurfaceVariant
                     )
                 }
             }
@@ -167,6 +160,9 @@ fun ChatThermalGuardBanner(
     thermalState: ThermalRuntimeActionState,
     modifier: Modifier = Modifier
 ) {
+    val colors = MaterialTheme.colorScheme
+    val semantic = QuantTheme.colors
+
     if (!thermalState.autoProtectionEnabled ||
         thermalState.severity.statusCode < DeviceCapabilities.THERMAL_STATUS_MODERATE
     ) {
@@ -174,8 +170,8 @@ fun ChatThermalGuardBanner(
     }
 
     val isSevereOrCritical = thermalState.severity.statusCode >= DeviceCapabilities.THERMAL_STATUS_SEVERE
-    val bannerColor = if (isSevereOrCritical) QuantRose else ThermalAmber
-    val bgColor = if (isSevereOrCritical) QuantRoseContainer.copy(alpha = 0.5f) else ThermalAmber.copy(alpha = 0.12f)
+    val bannerColor = if (isSevereOrCritical) semantic.rose else semantic.amber
+    val bgColor = if (isSevereOrCritical) semantic.roseContainer.copy(alpha = 0.6f) else semantic.amberContainer.copy(alpha = 0.55f)
     val headline = when (thermalState.severity) {
         ThermalSeverity.CRITICAL -> "CRITICAL TEMP · INFERENCE STOPPED & MEMORY RELEASED"
         ThermalSeverity.SEVERE -> "SEVERE TEMP · SPEED THROTTLED & NON-ESSENTIAL PAUSED"
@@ -186,9 +182,11 @@ fun ChatThermalGuardBanner(
     Column(
         modifier = modifier
             .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp)
+            .clip(RoundedCornerShape(14.dp))
             .background(bgColor)
-            .border(0.6.dp, bannerColor.copy(alpha = 0.4f))
-            .padding(horizontal = 12.dp, vertical = 5.dp)
+            .border(1.dp, bannerColor.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+            .padding(horizontal = 12.dp, vertical = 7.dp)
             .testTag("chat_thermal_guard_banner"),
         verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
@@ -200,7 +198,7 @@ fun ChatThermalGuardBanner(
         Text(
             text = thermalState.lastThermalEventNote ?: thermalState.severity.recommendedBehaviorSummary,
             style = QuantTextStyles.LabelSm,
-            color = QuantOnSurfaceVariant
+            color = colors.onSurface
         )
     }
 }

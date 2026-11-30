@@ -5,6 +5,7 @@ import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.util.Log
 import com.quantchat.engine.core.AcceleratorBackendType
+import com.quantchat.engine.core.BenchmarkMeasurementMode
 import com.quantchat.engine.core.BenchmarkResult
 import com.quantchat.engine.core.ChatTurn
 import com.quantchat.engine.core.EngineCapabilities
@@ -19,8 +20,10 @@ import com.quantchat.engine.core.InferenceBackend
 import com.quantchat.engine.core.InferenceThreadPriority
 import com.quantchat.engine.core.MmapLeaseHandle
 import com.quantchat.engine.core.MmapLifecycleRegistry
+import com.quantchat.engine.core.ModelCapabilityRole
 import com.quantchat.engine.core.ModelConfig
 import com.quantchat.engine.core.PromptTemplateFormatter
+import com.quantchat.engine.core.RuntimeCapabilities
 import com.quantchat.engine.core.SessionId
 import com.quantchat.engine.core.SessionSaveResult
 import kotlinx.coroutines.CancellationException
@@ -31,6 +34,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -66,13 +70,37 @@ class VulkanLlamaBackend : InferenceBackend {
                 supportsKvSession = true,
                 supportsTokenize = true,
                 supportsEmbedding = false,
-                supportsNativeBenchmark = true,
+                supportsNativeBenchmark = false,
                 supportsGpuOffload = available,
                 supportsNpuOffload = false,
                 gpuUnavailableReason = if (available) null else {
                     VulkanNativeBridge.lastLoadError() ?: "libquantchat_vulkan.so is not bundled."
                 },
                 npuUnavailableReason = "Vulkan module targets GPU shaders only."
+            )
+        }
+
+    override val runtimeCapabilities: RuntimeCapabilities
+        get() {
+            val available = VulkanNativeBridge.isLibraryAvailable()
+            val cfg = activeModelConfig
+            if (nativeHandle == 0L || cfg == null) {
+                return RuntimeCapabilities.UNLOADED_DEFAULT.copy(gpuOffload = available)
+            }
+            val effectiveRole = activeModelDetails?.modelRole
+                ?.takeIf { it != ModelCapabilityRole.UNKNOWN }
+                ?: cfg.modelRole
+            val isDedicatedEmbedding = effectiveRole == ModelCapabilityRole.DEDICATED_EMBEDDING
+            return RuntimeCapabilities(
+                chat = !isDedicatedEmbedding,
+                streaming = !isDedicatedEmbedding,
+                sessionPersistence = !isDedicatedEmbedding,
+                tokenization = true,
+                embeddings = false,
+                benchmarking = !isDedicatedEmbedding,
+                localHttpServer = false,
+                gpuOffload = available && cfg.gpuLayers > 0,
+                npuOffload = false
             )
         }
 
@@ -236,7 +264,8 @@ class VulkanLlamaBackend : InferenceBackend {
                     description = model.displayName,
                     contextLength = model.contextSize,
                     gpuActive = model.gpuLayers > 0,
-                    gpuFallbackReason = null
+                    gpuFallbackReason = null,
+                    modelRole = model.modelRole
                 )
                 nativeHandle = handle
                 activeModelConfig = model
@@ -266,6 +295,9 @@ class VulkanLlamaBackend : InferenceBackend {
         val job = launch(Dispatchers.IO) {
             try {
                 val generatedCount = engineMutex.withLock {
+                    if (stopRequested) {
+                        return@withLock 0
+                    }
                     val handle = nativeHandle
                     val modelCfg = activeModelConfig
                     if (handle == 0L || modelCfg == null || modelCfg.modelId != request.modelId) {
@@ -282,18 +314,22 @@ class VulkanLlamaBackend : InferenceBackend {
                         tokensEmitted = 0
                     )
 
-                    val turns = PromptTemplateFormatter.buildTurns(
-                        systemPrompt = request.systemPrompt,
-                        history = request.history,
-                        userPrompt = request.userPrompt
-                    )
-                    val formattedPrompt = formatChatInternal(handle, turns, "")
-                        ?: PromptTemplateFormatter.formatFallback(
-                            modelFamilyHint = request.modelFamilyHint,
+                    val formattedPrompt = if (request.useRawPrompt) {
+                        request.userPrompt
+                    } else {
+                        val turns = PromptTemplateFormatter.buildTurns(
                             systemPrompt = request.systemPrompt,
                             history = request.history,
                             userPrompt = request.userPrompt
                         )
+                        formatChatInternal(handle, turns, "")
+                            ?: PromptTemplateFormatter.formatFallback(
+                                modelFamilyHint = request.modelFamilyHint,
+                                systemPrompt = request.systemPrompt,
+                                history = request.history,
+                                userPrompt = request.userPrompt
+                            )
+                    }
 
                     val effectiveThreads = (request.threadsOverride ?: modelCfg.threads).coerceIn(1, 16)
                     val prevPriority = runCatching { Process.getThreadPriority(Process.myTid()) }.getOrNull()
@@ -422,11 +458,22 @@ class VulkanLlamaBackend : InferenceBackend {
         prefillTokens: Int,
         decodeTokens: Int
     ): BenchmarkResult = withContext(Dispatchers.IO) {
+        stopRequested = false
         engineMutex.withLock {
+            if (stopRequested || !isActive) {
+                throw EngineError.Cancelled("Vulkan benchmark cancelled before execution.")
+            }
             val handle = nativeHandle
             val modelCfg = activeModelConfig
             if (handle == 0L || modelCfg == null) {
                 throw EngineError.GpuBackendError("Load a GGUF model on Vulkan before benchmarking.")
+            }
+            if (!runtimeCapabilities.benchmarking) {
+                val effectiveRole = activeModelDetails?.modelRole ?: modelCfg.modelRole
+                throw EngineError.UnsupportedCapability(
+                    "benchmarking",
+                    "Benchmarking is disabled for ${effectiveRole.label} models."
+                )
             }
             val effectiveThreads = threads.coerceIn(1, 16)
             _lifecycleState.value = EngineLifecycleState.Benchmarking(modelCfg.modelId)
@@ -460,6 +507,9 @@ class VulkanLlamaBackend : InferenceBackend {
                     callback = callback
                 )
                 val endMs = System.currentTimeMillis()
+                if (stopRequested || !isActive) {
+                    throw EngineError.Cancelled("Vulkan benchmark cancelled.")
+                }
                 if (generated < 0) {
                     throw EngineError.GpuBackendError("Vulkan benchmark returned code $generated")
                 }
@@ -487,26 +537,23 @@ class VulkanLlamaBackend : InferenceBackend {
                     prefillTokens = actualPrefillTokens,
                     decodeTokens = actualDecodeTokens,
                     elapsedMs = totalMs,
-                    isNativeBench = true,
+                    isNativeBench = false,
                     notes = String.format(
                         Locale.US,
-                        "Measured Vulkan GPU (%dL · %dT)",
+                        "Segmented Prefill/Decode timing on Vulkan GPU (%dL · %dT)",
                         modelCfg.gpuLayers,
                         effectiveThreads
-                    )
+                    ),
+                    measurementMode = BenchmarkMeasurementMode.SEGMENTED_INFERENCE,
+                    prefillElapsedMs = prefillMs,
+                    decodeElapsedMs = decodeMs
                 )
             } finally {
                 if (prevPriority != null) {
                     runCatching { Process.setThreadPriority(prevPriority) }
                 }
                 if (nativeHandle == handle) {
-                    _lifecycleState.value = EngineLifecycleState.Ready(
-                        modelId = modelCfg.modelId,
-                        contextId = (handle and 0x7FFFFFFFL).toInt().coerceAtLeast(1),
-                        config = modelCfg,
-                        activeSessionId = activeSessionId,
-                        modelDetails = activeModelDetails
-                    )
+                    syncReadyStateLocked(handle, modelCfg)
                 }
             }
         }
@@ -521,6 +568,7 @@ class VulkanLlamaBackend : InferenceBackend {
     }
 
     override suspend fun detokenize(tokens: IntArray): String = withContext(Dispatchers.IO) {
+        if (tokens.isEmpty()) return@withContext ""
         engineMutex.withLock {
             val handle = nativeHandle
             if (handle == 0L) throw EngineError.BackendInitFailed("No active Vulkan context for detokenize.")
@@ -530,8 +578,8 @@ class VulkanLlamaBackend : InferenceBackend {
 
     override suspend fun embed(text: String): FloatArray {
         throw EngineError.UnsupportedCapability(
-            "Embedding",
-            "Vulkan backend currently targets generative completion."
+            "embeddings",
+            "Vulkan GPU backend targets generative completion; embeddings are unsupported on Vulkan."
         )
     }
 
@@ -543,12 +591,16 @@ class VulkanLlamaBackend : InferenceBackend {
         engineMutex.withLock {
             val handle = nativeHandle
             if (handle == 0L) throw EngineError.BackendInitFailed("No active Vulkan context to save session.")
-            val ok = runCatching { VulkanNativeBridge.nativeSaveSession(handle, path) }.getOrDefault(false)
-            if (!ok) {
+            val rawSaved = runCatching { VulkanNativeBridge.nativeSaveSessionTokens(handle, path) }.getOrDefault(-1)
+            if (rawSaved < 0) {
                 throw EngineError.SessionCorrupted(sessionId, "Vulkan saveSession failed.")
             }
+            val clampedSaved = rawSaved.coerceIn(0, maxTokens.coerceAtLeast(0))
             activeSessionId = sessionId
-            SessionSaveResult(sessionId = sessionId, path = path, tokensSaved = maxTokens)
+            activeModelConfig?.let { modelCfg ->
+                syncReadyStateLocked(handle, modelCfg)
+            }
+            SessionSaveResult(sessionId = sessionId, path = path, tokensSaved = clampedSaved)
         }
     }
 
@@ -562,9 +614,22 @@ class VulkanLlamaBackend : InferenceBackend {
                     throw EngineError.SessionCorrupted(sessionId, "Vulkan loadSession returned $count.")
                 }
                 activeSessionId = sessionId
+                activeModelConfig?.let { modelCfg ->
+                    syncReadyStateLocked(handle, modelCfg)
+                }
                 count
             }
         }
+
+    private fun syncReadyStateLocked(handle: Long, modelCfg: ModelConfig) {
+        _lifecycleState.value = EngineLifecycleState.Ready(
+            modelId = modelCfg.modelId,
+            contextId = (handle and 0x7FFFFFFFL).toInt().coerceAtLeast(1),
+            config = modelCfg,
+            activeSessionId = activeSessionId,
+            modelDetails = activeModelDetails
+        )
+    }
 
     override suspend fun formatChat(turns: List<ChatTurn>, template: String): String? =
         withContext(Dispatchers.IO) {
@@ -608,6 +673,7 @@ class VulkanLlamaBackend : InferenceBackend {
         activeModelConfig = null
         activeModelDetails = null
         activeSessionId = null
+        stopRequested = false
         _lifecycleState.value = EngineLifecycleState.Initialized(versionInfo, capabilities)
     }
 }

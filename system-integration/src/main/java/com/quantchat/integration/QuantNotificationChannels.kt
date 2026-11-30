@@ -18,10 +18,12 @@ object QuantNotificationChannels {
     const val CHANNEL_DOWNLOADS = "quantchat_model_downloads"
     const val CHANNEL_INFERENCE = "quantchat_local_inference"
     const val CHANNEL_MAINTENANCE = "quantchat_model_maintenance"
+    const val CHANNEL_LOCAL_API = "quantchat_local_api_server"
 
     const val NOTIFICATION_ID_DOWNLOAD = 2301
     const val NOTIFICATION_ID_INFERENCE = 2302
     const val NOTIFICATION_ID_MAINTENANCE = 2303
+    const val NOTIFICATION_ID_LOCAL_API = 2304
 
     fun ensureChannels(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -54,7 +56,18 @@ object QuantNotificationChannels {
             setShowBadge(false)
         }
 
-        nm.createNotificationChannels(listOf(downloadChannel, inferenceChannel, maintenanceChannel))
+        val localApiChannel = NotificationChannel(
+            CHANNEL_LOCAL_API,
+            "Local OpenAI HTTP API Server",
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = "Keeps the local OpenAI-compatible HTTP server alive when QuantChat is backgrounded."
+            setShowBadge(false)
+        }
+
+        nm.createNotificationChannels(
+            listOf(downloadChannel, inferenceChannel, maintenanceChannel, localApiChannel)
+        )
     }
 
     fun hasPostNotificationsPermission(context: Context): Boolean {
@@ -209,6 +222,54 @@ object QuantNotificationChannels {
             .setAutoCancel(true)
             .setSilent(true)
             .setContentIntent(openModelsPending)
+            .build()
+    }
+
+    fun buildLocalApiNotification(
+        context: Context,
+        snapshot: LocalApiServiceSnapshot
+    ): Notification {
+        ensureChannels(context)
+        val title = if (snapshot.lanAccessEnabled) {
+            "QuantChat API Server · LAN Token Auth"
+        } else {
+            "QuantChat API Server · Loopback"
+        }
+        val details = buildString {
+            append(snapshot.endpointUrl.ifBlank { "http://127.0.0.1:8080/v1" })
+            append(" · ")
+            append(snapshot.modelName.ifBlank { "No model loaded" })
+            if (snapshot.idleTimeoutMinutes > 0) {
+                append(" · idle ").append(snapshot.idleTimeoutMinutes).append("m")
+            }
+        }
+        val openAppPending = buildLaunchPendingIntent(
+            context = context,
+            requestCode = 601,
+            openModelsTab = false
+        )
+        val stopIntent = Intent(context, LocalApiForegroundService::class.java).apply {
+            action = LocalApiForegroundService.ACTION_STOP
+        }
+        val stopPending = PendingIntent.getService(
+            context,
+            602,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val smallIcon = context.applicationInfo.icon.takeIf { it != 0 }
+            ?: android.R.drawable.stat_sys_upload_done
+
+        return NotificationCompat.Builder(context, CHANNEL_LOCAL_API)
+            .setSmallIcon(smallIcon)
+            .setContentTitle(title)
+            .setContentText(details)
+            .setOnlyAlertOnce(true)
+            .setOngoing(snapshot.isRunning)
+            .setSilent(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setContentIntent(openAppPending)
+            .addAction(0, "Stop Server", stopPending)
             .build()
     }
 

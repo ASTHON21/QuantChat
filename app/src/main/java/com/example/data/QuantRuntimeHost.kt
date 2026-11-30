@@ -9,14 +9,19 @@ import com.example.data.local.ChatRepository
 import com.quantchat.engine.core.AcceleratorBackendType
 import com.quantchat.engine.core.AcceleratorPreference
 import com.quantchat.engine.core.ChatTurn
+import com.quantchat.engine.core.ContextTokenBreakdown
 import com.quantchat.engine.core.CpuScheduleMode
+import com.quantchat.engine.core.EmbeddingResult
 import com.quantchat.engine.core.EngineError
+import com.quantchat.engine.core.EngineLifecycleState
 import com.quantchat.engine.core.GenerationEvent
 import com.quantchat.engine.core.InferenceBackend
 import com.quantchat.engine.core.MmapLifecycleRegistry
+import com.quantchat.engine.core.ModelCapabilityRole
 import com.quantchat.engine.core.ModelId
 import com.quantchat.engine.core.NpuInferenceBackend
 import com.quantchat.engine.core.SafeDeleteCheck
+import com.quantchat.engine.core.TokenizeRoundTripResult
 import com.quantchat.engine.llamacpp.LlamaCppBackend
 import com.quantchat.engine.vulkan.VulkanLlamaBackend
 import com.quantchat.engine.vulkan.VulkanNativeBridge
@@ -27,6 +32,7 @@ import com.quantchat.integration.BackgroundTaskRegistry
 import com.quantchat.integration.DownloadServiceSnapshot
 import com.quantchat.integration.ForegroundServiceLauncher
 import com.quantchat.integration.InferenceServiceSnapshot
+import com.quantchat.integration.LocalApiServiceSnapshot
 import com.quantchat.integration.MaintenanceReport
 import com.quantchat.integration.ModelMaintenanceWorker
 import com.quantchat.integration.SystemIntegrationBridge
@@ -37,12 +43,20 @@ import com.quantchat.model.SafeDeleteOutcome
 import com.quantchat.model.StorageSpaceSnapshot
 import com.quantchat.resource.AdmissionDowngradeSuggestion
 import com.quantchat.resource.AdmissionVerdict
+import com.quantchat.resource.IdleUnloadResult
 import com.quantchat.resource.OrchestratorSnapshot
 import com.quantchat.resource.RuntimeOrchestrator
 import com.quantchat.resource.RuntimeResourceManager
+import com.quantchat.server.AccessLogEntry
+import com.quantchat.server.LanNetworkPreflight
 import com.quantchat.server.LocalHttpServer
 import com.quantchat.server.LocalOpenAiRouter
+import com.quantchat.server.LocalServerConfig
+import com.quantchat.server.LocalServerHostMode
 import com.quantchat.server.LocalServerState
+import com.quantchat.server.LocalServerTokenGenerator
+import com.quantchat.server.RuntimeStatusReport
+import com.quantchat.server.RuntimeUnloadOutcome
 import com.quantchat.session.SessionCacheManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -184,10 +198,32 @@ class QuantRuntimeHost internal constructor(
         strictArtifactVerification = true
     )
 
-    val localHttpServer = LocalHttpServer(LocalOpenAiRouter(orchestrator.backend))
+    val localHttpServer = LocalHttpServer(
+        LocalOpenAiRouter(
+            backend = orchestrator.backend,
+            capabilitiesProvider = { orchestrator.snapshot.value.runtimeCapabilities },
+            activeModelRoleProvider = { orchestrator.snapshot.value.activeModelRole },
+            embedProvider = { text -> orchestrator.generateEmbedding(text) },
+            runtimeStatusProvider = { buildHttpRuntimeStatusReport() },
+            unloadProvider = {
+                when (val outcome = orchestrator.unloadModelIfIdle()) {
+                    is IdleUnloadResult.Unloaded -> {
+                        _runtimeState.value = LocalRuntimeState.Unloaded()
+                        RuntimeUnloadOutcome.Unloaded(outcome.previousModelId)
+                    }
+                    IdleUnloadResult.NoModelLoaded -> RuntimeUnloadOutcome.NoModelLoaded
+                    is IdleUnloadResult.Busy -> RuntimeUnloadOutcome.Busy(outcome.reason)
+                }
+            },
+            externalBusyProvider = {
+                orchestrator.isBusy() || _isGenerating.value || loadJob?.isActive == true
+            }
+        )
+    )
 
     val orchestratorSnapshot: StateFlow<OrchestratorSnapshot> = orchestrator.snapshot
     val localServerState: StateFlow<LocalServerState> = localHttpServer.state
+    val localServerAccessLogs: StateFlow<List<AccessLogEntry>> = localHttpServer.accessLogs
     val backgroundServicesStatus: StateFlow<BackgroundServicesStatus> = BackgroundTaskRegistry.status
 
     val allThreads: Flow<List<ChatThread>> = chatRepository.allThreads
@@ -250,9 +286,14 @@ class QuantRuntimeHost internal constructor(
     var calibrationJob: Job? = null
         private set
 
+    @Volatile
+    var benchmarkJob: Job? = null
+        private set
+
     private var metadataJob: Job? = null
     private var lastDownloadNotifyMs: Long = 0L
     private var lastInferenceNotifyMs: Long = 0L
+    private var lastLocalApiNotifyMs: Long = 0L
 
     init {
         BackgroundTaskRegistry.registerHost(this)
@@ -265,6 +306,65 @@ class QuantRuntimeHost internal constructor(
     private fun startObserversAndRestore() {
         hostScope.launch {
             orchestrator.initialize()
+        }
+        hostScope.launch {
+            var lastBaseUrl: String? = null
+            var lastLan = false
+            var lastIdle = -1
+            var lastRequests = -1L
+            localHttpServer.state.collect { serverState ->
+                orchestrator.updateLocalHttpServerState(serverState is LocalServerState.Running)
+                if (serverState is LocalServerState.Running) {
+                    val now = System.currentTimeMillis()
+                    val configChanged = lastBaseUrl != serverState.baseUrl ||
+                        lastLan != serverState.lanAccessEnabled ||
+                        lastIdle != serverState.idleTimeoutMinutes
+                    val requestsChanged = lastRequests != serverState.requestsServed
+                    if (configChanged || (requestsChanged && now - lastLocalApiNotifyMs >= NOTIFICATION_UPDATE_INTERVAL_MS)) {
+                        lastBaseUrl = serverState.baseUrl
+                        lastLan = serverState.lanAccessEnabled
+                        lastIdle = serverState.idleTimeoutMinutes
+                        lastRequests = serverState.requestsServed
+                        lastLocalApiNotifyMs = now
+                        val modelName = (_runtimeState.value as? LocalRuntimeState.Ready)?.file?.displayFileName ?: ""
+                        ForegroundServiceLauncher.startOrUpdateLocalApiService(
+                            appContext,
+                            LocalApiServiceSnapshot(
+                                isRunning = true,
+                                endpointUrl = serverState.baseUrl,
+                                modelName = modelName,
+                                lanAccessEnabled = serverState.lanAccessEnabled,
+                                idleTimeoutMinutes = serverState.idleTimeoutMinutes,
+                                phaseLabel = "Listening (${serverState.requestsServed} req)"
+                            )
+                        )
+                    }
+                } else {
+                    lastBaseUrl = null
+                    lastRequests = -1L
+                    val existing = BackgroundTaskRegistry.status.value.localApiService
+                    if (existing.isRunning || existing.foregroundActive) {
+                        ForegroundServiceLauncher.stopLocalApiService(appContext, "Stopped")
+                    }
+                }
+            }
+        }
+        hostScope.launch {
+            runtimeState.collect { rtState ->
+                val running = localHttpServer.state.value as? LocalServerState.Running ?: return@collect
+                val modelName = (rtState as? LocalRuntimeState.Ready)?.file?.displayFileName ?: ""
+                ForegroundServiceLauncher.startOrUpdateLocalApiService(
+                    appContext,
+                    LocalApiServiceSnapshot(
+                        isRunning = true,
+                        endpointUrl = running.baseUrl,
+                        modelName = modelName,
+                        lanAccessEnabled = running.lanAccessEnabled,
+                        idleTimeoutMinutes = running.idleTimeoutMinutes,
+                        phaseLabel = "Listening (${running.requestsServed} req)"
+                    )
+                )
+            }
         }
         hostScope.launch {
             var lastHandledEmergencyCount = 0
@@ -282,6 +382,11 @@ class QuantRuntimeHost internal constructor(
                             calibrationJob?.cancel()
                             _snackbarMessage.value =
                                 "Thermal Guard (${thermal.severity.label}): paused thread calibration."
+                        }
+                        if (benchmarkJob?.isActive == true) {
+                            benchmarkJob?.cancel()
+                            _snackbarMessage.value =
+                                "Thermal Guard (${thermal.severity.label}): paused hardware benchmark."
                         }
                     }
                     if (thermal.inferenceBlocked && thermal.autoProtectionEnabled) {
@@ -389,6 +494,12 @@ class QuantRuntimeHost internal constructor(
         }
     }
 
+    override fun onStopLocalApiFromNotification() {
+        hostScope.launch {
+            stopLocalHttpServer()
+        }
+    }
+
     override suspend fun runMaintenanceSweep(checkUpdatesOnline: Boolean): MaintenanceReport {
         val activeDownloadName = _activeDownload.value
             .takeIf { it.phase == DownloadPhase.DOWNLOADING }
@@ -482,8 +593,13 @@ class QuantRuntimeHost internal constructor(
                     headerMetadata = outcome.headerMetadata
                 )
                 hfRepository.saveLastLoadedModel(file.diskFileName)
-                val backendStatus = orchestrator.snapshot.value.backendRuntimeStatus
+                val snap = orchestrator.snapshot.value
+                val backendStatus = snap.backendRuntimeStatus
+                val isDedicatedEmbedding = snap.activeModelRole == ModelCapabilityRole.DEDICATED_EMBEDDING ||
+                    outcome.readyState.modelDetails?.modelRole == ModelCapabilityRole.DEDICATED_EMBEDDING
                 _snackbarMessage.value = when {
+                    isDedicatedEmbedding ->
+                        "Loaded ${file.displayFileName} as Dedicated Embedding model (CPU runtime · chat disabled)."
                     backendStatus.fallbackOccurred ->
                         "Vulkan fallback → safe CPU mode (${backendStatus.fallbackReason ?: "incompatible driver"})"
                     backendStatus.activeBackend == AcceleratorBackendType.VULKAN_GPU ->
@@ -597,6 +713,13 @@ class QuantRuntimeHost internal constructor(
         val readyState = _runtimeState.value as? LocalRuntimeState.Ready
         if (readyState == null) {
             _snackbarMessage.value = "Load a downloaded .gguf model first to run offline chat."
+            return
+        }
+        val snapshot = orchestrator.snapshot.value
+        if (!snapshot.runtimeCapabilities.chat) {
+            val roleLabel = snapshot.activeModelRole.label
+            _snackbarMessage.value =
+                "${readyState.file.displayFileName} ($roleLabel) does not support generative chat completions."
             return
         }
 
@@ -746,6 +869,34 @@ class QuantRuntimeHost internal constructor(
                 _streamingMessage.value = null
                 _runtimeState.value = LocalRuntimeState.Unloaded("Stopped & released due to Critical device temperature.")
                 _snackbarMessage.value = e.reason
+            } catch (e: EngineError.ContextOverflow) {
+                Log.w(HOST_TAG, "Prompt exceeds context window: ${e.message}")
+                val errAt = System.currentTimeMillis()
+                val errText = "${e.message} Shorten your prompt or increase Context Window in Inference Settings."
+                val errMsg = ChatMessage(
+                    id = "err_${UUID.randomUUID().toString().take(8)}",
+                    threadId = threadId,
+                    role = ChatRole.ASSISTANT,
+                    text = errText,
+                    modelLabel = readyState.file.displayFileName,
+                    timestampMs = errAt,
+                    timestampLabel = ChatRepository.formatTimestamp(errAt),
+                    isStreaming = false,
+                    isError = true
+                )
+                chatRepository.upsertMessage(errMsg)
+                chatRepository.upsertThread(
+                    ChatThread(
+                        id = threadId,
+                        title = updatedTitle,
+                        preview = errText.replace('\n', ' ').take(90),
+                        modelFileName = readyState.file.displayFileName,
+                        updatedAtMs = errAt,
+                        timestampLabel = ChatRepository.formatTimestamp(errAt)
+                    )
+                )
+                _streamingMessage.value = null
+                _snackbarMessage.value = e.message
             } catch (e: Exception) {
                 Log.e(HOST_TAG, "Local llama.cpp generation failed", e)
                 val errAt = System.currentTimeMillis()
@@ -994,6 +1145,246 @@ class QuantRuntimeHost internal constructor(
         refreshLocalWeights()
     }
 
+    fun startLocalHttpServer(port: Int) {
+        if (port !in LocalServerConfig.MIN_PORT..LocalServerConfig.MAX_PORT) {
+            _snackbarMessage.value = "Port must be between ${LocalServerConfig.MIN_PORT} and ${LocalServerConfig.MAX_PORT}."
+            return
+        }
+        hostScope.launch {
+            val saved = _inferenceSettings.value
+            val token = saved.localServerBearerToken.ifBlank {
+                hfRepository.ensureLocalServerToken()
+            }
+            if (port != saved.localServerPort || token != saved.localServerBearerToken) {
+                hfRepository.saveLocalServerPreferences(
+                    port = port,
+                    lanEnabled = saved.localServerLanEnabled,
+                    requireTokenOnLoopback = saved.localServerRequireTokenOnLoopback,
+                    bearerToken = token,
+                    idleTimeoutMinutes = saved.localServerIdleTimeoutMinutes
+                )
+            }
+            val config = saved.copy(localServerBearerToken = token).toLocalServerConfig().copy(port = port)
+            startLocalHttpServerWithConfig(config)
+        }
+    }
+
+    fun startLocalHttpServer() {
+        hostScope.launch {
+            val saved = _inferenceSettings.value
+            startLocalHttpServerWithConfig(saved.toLocalServerConfig())
+        }
+    }
+
+    private suspend fun startLocalHttpServerWithConfig(initialConfig: LocalServerConfig) {
+        val saved = _inferenceSettings.value
+        val effectiveToken = if (initialConfig.requiresAuth() && initialConfig.bearerToken.isBlank()) {
+            hfRepository.ensureLocalServerToken()
+        } else if (saved.localServerBearerToken.isBlank()) {
+            hfRepository.ensureLocalServerToken()
+        } else {
+            initialConfig.bearerToken.ifBlank { saved.localServerBearerToken }
+        }
+
+        val resolvedConfig = initialConfig.copy(bearerToken = effectiveToken)
+        val result = localHttpServer.startAndAwait(
+            config = resolvedConfig,
+            lanPreflightProvider = { hfRepository.checkLanPreflight() },
+            onAutoStopped = { reason ->
+                orchestrator.updateLocalHttpServerState(false)
+                ForegroundServiceLauncher.stopLocalApiService(appContext, "Idle auto-stopped")
+                _snackbarMessage.value = reason
+            }
+        )
+        orchestrator.updateLocalHttpServerState(result is LocalServerState.Running)
+        when (result) {
+            is LocalServerState.Running -> {
+                val activeModelName = (_runtimeState.value as? LocalRuntimeState.Ready)?.file?.displayFileName ?: ""
+                ForegroundServiceLauncher.startOrUpdateLocalApiService(
+                    appContext,
+                    LocalApiServiceSnapshot(
+                        isRunning = true,
+                        endpointUrl = result.baseUrl,
+                        modelName = activeModelName,
+                        lanAccessEnabled = result.lanAccessEnabled,
+                        idleTimeoutMinutes = result.idleTimeoutMinutes,
+                        phaseLabel = "Listening (${result.requestsServed} req)"
+                    )
+                )
+                _snackbarMessage.value = buildString {
+                    append("Local OpenAI API listening on ${result.baseUrl}")
+                    if (result.lanAccessEnabled) {
+                        append(" (LAN Token Auth)")
+                    }
+                }
+            }
+            is LocalServerState.Error -> {
+                ForegroundServiceLauncher.stopLocalApiService(appContext, "Error")
+                _snackbarMessage.value = "Local HTTP server error: ${result.message}"
+            }
+            LocalServerState.Stopped -> {
+                ForegroundServiceLauncher.stopLocalApiService(appContext, "Stopped")
+            }
+        }
+    }
+
+    fun stopLocalHttpServer() {
+        localHttpServer.stop()
+        orchestrator.updateLocalHttpServerState(false)
+        ForegroundServiceLauncher.stopLocalApiService(appContext, "Stopped")
+        _snackbarMessage.value = "Local HTTP server stopped."
+    }
+
+    fun toggleLocalHttpServer(enabled: Boolean) {
+        if (enabled) {
+            startLocalHttpServer()
+        } else {
+            stopLocalHttpServer()
+        }
+    }
+
+    fun updateLocalServerConfig(
+        port: Int,
+        lanEnabled: Boolean,
+        requireTokenOnLoopback: Boolean,
+        idleTimeoutMinutes: Int
+    ) {
+        if (port !in LocalServerConfig.MIN_PORT..LocalServerConfig.MAX_PORT) {
+            _snackbarMessage.value = "Port must be between ${LocalServerConfig.MIN_PORT} and ${LocalServerConfig.MAX_PORT}."
+            return
+        }
+        hostScope.launch {
+            if (lanEnabled) {
+                val preflight = hfRepository.checkLanPreflight()
+                if (!preflight.lanAvailable) {
+                    _snackbarMessage.value = preflight.reason
+                        ?: "Connect to Wi-Fi or Ethernet before enabling LAN access."
+                    return@launch
+                }
+            }
+            val current = _inferenceSettings.value
+            val token = current.localServerBearerToken.ifBlank {
+                hfRepository.ensureLocalServerToken()
+            }
+            val cleanIdle = idleTimeoutMinutes.coerceIn(0, 240)
+            hfRepository.saveLocalServerPreferences(
+                port = port,
+                lanEnabled = lanEnabled,
+                requireTokenOnLoopback = requireTokenOnLoopback,
+                bearerToken = token,
+                idleTimeoutMinutes = cleanIdle
+            )
+            val updatedConfig = LocalServerConfig(
+                hostMode = if (lanEnabled) LocalServerHostMode.LAN_OPT_IN else LocalServerHostMode.LOOPBACK_ONLY,
+                port = port,
+                requireTokenOnLoopback = requireTokenOnLoopback,
+                bearerToken = token,
+                idleTimeoutMinutes = cleanIdle
+            )
+            if (localHttpServer.state.value is LocalServerState.Running) {
+                startLocalHttpServerWithConfig(updatedConfig)
+            } else {
+                _snackbarMessage.value = if (lanEnabled) {
+                    "LAN opt-in saved (port $port, Bearer Token required)."
+                } else {
+                    "Local API config saved (127.0.0.1:$port)."
+                }
+            }
+        }
+    }
+
+    fun rotateLocalServerToken() {
+        hostScope.launch {
+            val newToken = LocalServerTokenGenerator.generateToken()
+            val current = _inferenceSettings.value
+            hfRepository.saveLocalServerPreferences(
+                port = current.localServerPort,
+                lanEnabled = current.localServerLanEnabled,
+                requireTokenOnLoopback = current.localServerRequireTokenOnLoopback,
+                bearerToken = newToken,
+                idleTimeoutMinutes = current.localServerIdleTimeoutMinutes
+            )
+            localHttpServer.updateLiveTokenIfSameBinding(
+                current.copy(localServerBearerToken = newToken).toLocalServerConfig()
+            )
+            _snackbarMessage.value = "Generated fresh Bearer API Token."
+        }
+    }
+
+    fun clearLocalServerAccessLogs() {
+        localHttpServer.clearAccessLogs()
+    }
+
+    fun resolveLanPreflight(): LanNetworkPreflight = hfRepository.checkLanPreflight()
+
+    private fun buildHttpRuntimeStatusReport(): RuntimeStatusReport {
+        val snap = orchestrator.snapshot.value
+        val state = snap.lifecycleState
+        val ready = state as? EngineLifecycleState.Ready
+        val metrics = snap.liveMetrics
+        val totalRam = metrics?.totalRamMb ?: 0L
+        val availRam = metrics?.availableRamMb ?: 0L
+        val usedRam = (metrics?.processMemory?.effectiveProcessFootprintMb ?: 0L).takeIf { it > 0L }
+            ?: (totalRam - availRam).coerceAtLeast(0L)
+        val loadState = when (state) {
+            EngineLifecycleState.Uninitialized -> "UNINITIALIZED"
+            is EngineLifecycleState.Initialized -> "IDLE"
+            is EngineLifecycleState.LoadingModel -> "LOADING"
+            is EngineLifecycleState.Ready -> "READY"
+            is EngineLifecycleState.Generating -> "GENERATING"
+            is EngineLifecycleState.Benchmarking -> "BENCHMARKING"
+            is EngineLifecycleState.Unloading -> "UNLOADING"
+            is EngineLifecycleState.Faulted -> "FAULTED"
+        }
+        val activeTask = when {
+            snap.calibrationProgress.running -> "CALIBRATING"
+            snap.isBenchmarking || state is EngineLifecycleState.Benchmarking -> "BENCHMARKING"
+            state is EngineLifecycleState.Generating -> "GENERATING"
+            state is EngineLifecycleState.LoadingModel -> "LOADING_MODEL"
+            state is EngineLifecycleState.Unloading -> "UNLOADING"
+            else -> "IDLE"
+        }
+        return RuntimeStatusReport(
+            modelLoaded = ready != null,
+            activeModelId = ready?.modelId?.value,
+            activeModelName = ready?.config?.displayName,
+            activeModelRole = snap.activeModelRole.name,
+            loadState = loadState,
+            activeBackend = snap.backendRuntimeStatus.activeBackend.name,
+            cpuThreads = snap.schedulingDecision?.effectiveThreads ?: ready?.config?.threads ?: 0,
+            gpuOffloadLayers = snap.backendRuntimeStatus.appliedGpuLayers,
+            totalModelLayers = snap.backendRuntimeStatus.totalModelLayers,
+            memoryUsedMb = usedRam,
+            memoryAvailableMb = availRam,
+            memoryTotalMb = totalRam,
+            thermalSeverity = snap.thermalState.severity.name,
+            thermalStatusCode = snap.thermalState.severity.statusCode,
+            activeTask = activeTask
+        )
+    }
+
+    suspend fun tokenizeText(text: String): IntArray = orchestrator.tokenizeText(text)
+
+    suspend fun detokenizeTokens(tokens: IntArray): String = orchestrator.detokenizeTokens(tokens)
+
+    suspend fun runTokenizeRoundTrip(text: String): TokenizeRoundTripResult =
+        orchestrator.runTokenizeRoundTrip(text)
+
+    suspend fun computeContextTokenBreakdown(
+        systemPrompt: String,
+        history: List<ChatTurn>,
+        userPrompt: String,
+        contextSize: Int = _inferenceSettings.value.contextSize
+    ): ContextTokenBreakdown = orchestrator.computeContextTokenBreakdown(
+        systemPrompt = systemPrompt,
+        history = history,
+        userPrompt = userPrompt,
+        contextSize = contextSize
+    )
+
+    suspend fun generateEmbedding(text: String): EmbeddingResult =
+        orchestrator.generateEmbedding(text)
+
     fun runHardwareBenchmark() {
         val thermal = orchestrator.snapshot.value.thermalState
         if (thermal.nonEssentialTasksPaused && thermal.autoProtectionEnabled) {
@@ -1008,21 +1399,44 @@ class QuantRuntimeHost internal constructor(
             _snackbarMessage.value = "Load a local GGUF model first to benchmark real hardware throughput."
             return
         }
-        hostScope.launch {
+        val snapshot = orchestrator.snapshot.value
+        if (!snapshot.runtimeCapabilities.benchmarking) {
+            _snackbarMessage.value =
+                "Benchmarking unavailable for ${snapshot.activeModelRole.label} model."
+            return
+        }
+        if (benchmarkJob?.isActive == true || snapshot.isBenchmarking) return
+
+        benchmarkJob = hostScope.launch {
             try {
                 val result = orchestrator.runBenchmark()
                 _snackbarMessage.value = String.format(
                     Locale.US,
-                    "Benchmark complete: PP %.1f tok/s · TG %.1f tok/s",
+                    "Bench (%s): PP %.1f · TG %.1f tok/s",
+                    result.measurementMode.label,
                     result.prefillTokensPerSec,
                     result.decodeTokensPerSec
                 )
-            } catch (e: CancellationException) {
-                throw e
+            } catch (_: CancellationException) {
+                _snackbarMessage.value = "Hardware benchmark cancelled."
+            } catch (_: EngineError.Cancelled) {
+                _snackbarMessage.value = "Hardware benchmark cancelled."
+            } catch (e: EngineError.UnsupportedCapability) {
+                _snackbarMessage.value = e.message
+            } catch (e: EngineError.ThermalShutdown) {
+                _snackbarMessage.value = e.reason
             } catch (e: Exception) {
                 Log.e(HOST_TAG, "Benchmark failed", e)
                 _snackbarMessage.value = e.localizedMessage ?: "Hardware benchmark failed."
             }
+        }
+    }
+
+    fun cancelHardwareBenchmark() {
+        hostScope.launch {
+            orchestrator.cancelBenchmark()
+            benchmarkJob?.cancel()
+            _snackbarMessage.value = "Hardware benchmark cancelled."
         }
     }
 

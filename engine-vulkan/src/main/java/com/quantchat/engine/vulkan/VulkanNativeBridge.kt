@@ -195,5 +195,8 @@ object VulkanNativeBridge {
     external fun nativeSaveSession(handlePtr: Long, path: String): Boolean
 
     @JvmStatic
+    external fun nativeSaveSessionTokens(handlePtr: Long, path: String): Int
+
+    @JvmStatic
     external fun nativeLoadSession(handlePtr: Long, path: String): Int
 }

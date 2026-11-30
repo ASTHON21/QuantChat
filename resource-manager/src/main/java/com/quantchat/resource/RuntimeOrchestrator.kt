@@ -4,8 +4,10 @@ import com.quantchat.engine.core.AcceleratorPreference
 import com.quantchat.engine.core.BackendRuntimeStatus
 import com.quantchat.engine.core.BenchmarkResult
 import com.quantchat.engine.core.ChatTurn
+import com.quantchat.engine.core.ContextTokenBreakdown
 import com.quantchat.engine.core.CpuScheduleMode
 import com.quantchat.engine.core.DeviceCapabilities
+import com.quantchat.engine.core.EmbeddingResult
 import com.quantchat.engine.core.EngineCapabilities
 import com.quantchat.engine.core.EngineConfig
 import com.quantchat.engine.core.EngineError
@@ -16,12 +18,15 @@ import com.quantchat.engine.core.GenerationRequest
 import com.quantchat.engine.core.InferenceBackend
 import com.quantchat.engine.core.MmapLifecycleRegistry
 import com.quantchat.engine.core.MmapLifecycleSnapshot
+import com.quantchat.engine.core.ModelCapabilityRole
 import com.quantchat.engine.core.ModelConfig
 import com.quantchat.engine.core.ModelId
 import com.quantchat.engine.core.NpuCompatibilityReport
 import com.quantchat.engine.core.NpuInferenceBackend
 import com.quantchat.engine.core.NpuProbeResult
 import com.quantchat.engine.core.ResilientFailoverBackend
+import com.quantchat.engine.core.RuntimeCapabilities
+import com.quantchat.engine.core.TokenizeRoundTripResult
 import com.quantchat.engine.core.VulkanProbeResult
 import com.quantchat.engine.core.WorkloadClass
 import com.quantchat.hardware.DeviceHardwareProfile
@@ -34,8 +39,10 @@ import com.quantchat.model.LocalModelRegistry
 import com.quantchat.model.ModelFileVerifier
 import com.quantchat.model.ModelVerificationResult
 import com.quantchat.session.ContextBudgetSnapshot
+import com.quantchat.session.KvCacheFingerprintSpec
 import com.quantchat.session.SessionCacheManager
 import com.quantchat.session.SessionCacheMetadata
+import com.quantchat.session.SessionInvalidationEvent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -52,6 +59,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
+import kotlin.math.sqrt
 
 data class OrchestratorSnapshot(
     val lifecycleState: EngineLifecycleState,
@@ -81,7 +89,12 @@ data class OrchestratorSnapshot(
     val npuCompatibilityReport: NpuCompatibilityReport? = null,
     val deviceCapabilities: DeviceCapabilities? = null,
     val thermalState: ThermalRuntimeActionState = ThermalRuntimeActionState(),
-    val mmapLifecycle: MmapLifecycleSnapshot = MmapLifecycleSnapshot()
+    val mmapLifecycle: MmapLifecycleSnapshot = MmapLifecycleSnapshot(),
+    val runtimeCapabilities: RuntimeCapabilities = RuntimeCapabilities.UNLOADED_DEFAULT,
+    val activeModelRole: ModelCapabilityRole = ModelCapabilityRole.UNKNOWN,
+    val activeModelRoleReason: String? = null,
+    val activeModelHeader: GgufHeaderMetadata? = null,
+    val lastSessionInvalidation: SessionInvalidationEvent? = null
 )
 
 data class ModelLoadOutcome(
@@ -89,6 +102,12 @@ data class ModelLoadOutcome(
     val headerMetadata: GgufHeaderMetadata?,
     val admission: AdmissionAssessment
 )
+
+sealed interface IdleUnloadResult {
+    data class Unloaded(val previousModelId: String?) : IdleUnloadResult
+    data object NoModelLoaded : IdleUnloadResult
+    data class Busy(val reason: String) : IdleUnloadResult
+}
 
 class RuntimeOrchestrator(
     primaryBackend: InferenceBackend,
@@ -136,6 +155,11 @@ class RuntimeOrchestrator(
     private var activeModelFileSizeBytes: Long = 0L
     private var activeModelHeader: GgufHeaderMetadata? = null
     private var activeModelContextSize: Int = 2048
+    private var activeModelRole: ModelCapabilityRole = ModelCapabilityRole.UNKNOWN
+    private var activeModelRoleReason: String? = null
+
+    @Volatile
+    private var localHttpServerRunning: Boolean = false
 
     @Volatile
     private var calibrationCancelRequested: Boolean = false
@@ -162,7 +186,8 @@ class RuntimeOrchestrator(
                 autoProtectionEnabled = true,
                 requestedThreads = 4
             ),
-            mmapLifecycle = MmapLifecycleRegistry.snapshot.value
+            mmapLifecycle = MmapLifecycleRegistry.snapshot.value,
+            runtimeCapabilities = computeRuntimeCapabilities()
         )
     )
     val snapshot: StateFlow<OrchestratorSnapshot> = _snapshot.asStateFlow()
@@ -176,7 +201,10 @@ class RuntimeOrchestrator(
         orchestratorScope.launch {
             hardwareManager.deviceCapabilities.collect { caps ->
                 _snapshot.update { current ->
-                    current.copy(deviceCapabilities = caps)
+                    current.copy(
+                        deviceCapabilities = caps,
+                        runtimeCapabilities = computeRuntimeCapabilities()
+                    )
                 }
             }
         }
@@ -189,15 +217,33 @@ class RuntimeOrchestrator(
         }
         orchestratorScope.launch {
             resilientBackend.runtimeStatus.collect { status ->
+                val (role, reason) = currentActiveRoleInfo()
                 _snapshot.update { current ->
                     current.copy(
                         backendRuntimeStatus = status,
                         versionInfo = resilientBackend.versionInfo,
-                        capabilities = resilientBackend.capabilities
+                        capabilities = resilientBackend.capabilities,
+                        runtimeCapabilities = computeRuntimeCapabilities(),
+                        activeModelRole = role,
+                        activeModelRoleReason = reason
                     )
                 }
             }
         }
+    }
+
+    fun updateLocalHttpServerState(running: Boolean) {
+        localHttpServerRunning = running
+        _snapshot.update { current ->
+            current.copy(runtimeCapabilities = computeRuntimeCapabilities())
+        }
+    }
+
+    private fun computeRuntimeCapabilities(): RuntimeCapabilities =
+        resilientBackend.runtimeCapabilities.copy(localHttpServer = localHttpServerRunning)
+
+    private fun currentActiveRoleInfo(): Pair<ModelCapabilityRole, String?> = synchronized(configLock) {
+        activeModelRole to activeModelRoleReason
     }
 
     suspend fun initialize() {
@@ -274,6 +320,7 @@ class RuntimeOrchestrator(
                 metrics = profile.liveMetrics,
                 fallbackThreads = decision.effectiveThreads
             )
+            val (role, reason) = currentActiveRoleInfo()
             current.copy(
                 lifecycleState = resilientBackend.lifecycleState.value,
                 versionInfo = resilientBackend.versionInfo,
@@ -294,7 +341,11 @@ class RuntimeOrchestrator(
                 npuCapabilities = npuProbe,
                 npuCompatibilityReport = compatReport,
                 deviceCapabilities = caps,
-                thermalState = thermalState
+                thermalState = thermalState,
+                runtimeCapabilities = computeRuntimeCapabilities(),
+                activeModelRole = role,
+                activeModelRoleReason = reason,
+                activeModelHeader = synchronized(configLock) { activeModelHeader }
             )
         }
         return profile
@@ -449,12 +500,17 @@ class RuntimeOrchestrator(
         )
         val initThreads = (decision.effectiveThreads.takeIf { it > 0 } ?: threads).coerceIn(1, 16)
 
+        val detectedRole = header?.modelRole ?: ModelCapabilityRole.UNKNOWN
+        val detectedRoleReason = header?.roleClassificationReason
+
         synchronized(configLock) {
             activeModelId = modelId.value
             activeModelFilePath = diskFile.absolutePath
             activeModelFileSizeBytes = diskFile.length()
             activeModelHeader = header
             activeModelContextSize = contextSize
+            activeModelRole = detectedRole
+            activeModelRoleReason = detectedRoleReason
         }
 
         val npuProbe = profile.npuCapabilities ?: hardwareManager.probeNpuCapabilities()
@@ -472,15 +528,38 @@ class RuntimeOrchestrator(
             totalLayers = offloadPlan.totalLayers,
             useMmap = true,
             useMlock = false,
-            enableEmbedding = false
+            enableEmbedding = detectedRole == ModelCapabilityRole.DEDICATED_EMBEDDING,
+            modelRole = detectedRole
         )
 
         val ready = try {
-            resilientBackend.loadModel(config)
+            val loaded = resilientBackend.loadModel(config)
+            val resolvedRole = loaded.modelDetails?.modelRole
+                ?.takeIf { it != ModelCapabilityRole.UNKNOWN }
+                ?: detectedRole
+            val resolvedReason = loaded.modelDetails?.roleReason ?: detectedRoleReason
+            synchronized(configLock) {
+                activeModelRole = resolvedRole
+                activeModelRoleReason = resolvedReason
+            }
+            loaded
+        } catch (t: Throwable) {
+            if (resilientBackend.lifecycleState.value !is EngineLifecycleState.Ready) {
+                synchronized(configLock) {
+                    activeModelId = null
+                    activeModelFilePath = null
+                    activeModelFileSizeBytes = 0L
+                    activeModelHeader = null
+                    activeModelRole = ModelCapabilityRole.UNKNOWN
+                    activeModelRoleReason = null
+                }
+            }
+            throw t
         } finally {
             val postMetrics = resourceManager.liveMetrics()
             val finalProbe = resilientBackend.lastProbeResult.value ?: probe
             val compatReport = computeCompatibilityReportLocked(npuProbe, finalProbe)
+            val (role, reason) = currentActiveRoleInfo()
             _snapshot.update {
                 it.copy(
                     lifecycleState = resilientBackend.lifecycleState.value,
@@ -497,7 +576,11 @@ class RuntimeOrchestrator(
                     gpuOffloadPlan = offloadPlan,
                     npuCapabilities = npuProbe,
                     npuCompatibilityReport = compatReport,
-                    deviceCapabilities = hardwareManager.getDeviceCapabilities()
+                    deviceCapabilities = hardwareManager.getDeviceCapabilities(),
+                    runtimeCapabilities = computeRuntimeCapabilities(),
+                    activeModelRole = role,
+                    activeModelRoleReason = reason,
+                    activeModelHeader = synchronized(configLock) { activeModelHeader }
                 )
             }
         }
@@ -520,8 +603,27 @@ class RuntimeOrchestrator(
         maxTokens: Int,
         temperature: Float
     ): Flow<GenerationEvent> {
-        val fingerprint = sessionManager.buildFingerprint(modelId, contextSize, systemPrompt)
-        val restored = sessionManager.tryRestoreSession(resilientBackend, threadId, fingerprint)
+        val currentCaps = computeRuntimeCapabilities()
+        if (resilientBackend.lifecycleState.value is EngineLifecycleState.Ready && !currentCaps.chat) {
+            val (role, reason) = currentActiveRoleInfo()
+            throw EngineError.UnsupportedCapability(
+                capability = "chat",
+                reason = reason ?: "Active model (${role.label}) does not support generative chat completions."
+            )
+        }
+        val fpSpec = buildSessionFingerprintSpec(
+            modelId = modelId,
+            contextSize = contextSize,
+            systemPrompt = systemPrompt
+        )
+        val fingerprint = fpSpec.computeHash()
+        val restoreOutcome = sessionManager.inspectAndRestoreSession(resilientBackend, threadId, fpSpec)
+        val restored = restoreOutcome.metadata
+        if (restoreOutcome.invalidation != null) {
+            _snapshot.update { current ->
+                current.copy(lastSessionInvalidation = restoreOutcome.invalidation)
+            }
+        }
         val budget = sessionManager.prepareContextAndBudget(
             backend = resilientBackend,
             threadId = threadId,
@@ -561,6 +663,11 @@ class RuntimeOrchestrator(
         val thermalState = buildThermalStateLocked(metrics.thermalSeverity, caps, metrics, decision.effectiveThreads)
 
         _snapshot.update {
+            val resolvedInvalidation = when {
+                restoreOutcome.invalidation != null -> restoreOutcome.invalidation
+                restoreOutcome.isHit && it.lastSessionInvalidation?.threadId == threadId -> null
+                else -> it.lastSessionInvalidation
+            }
             it.copy(
                 hardwareProfile = profile,
                 lastContextBudget = budget,
@@ -571,7 +678,9 @@ class RuntimeOrchestrator(
                 modeThreadPreview = computeModePreviewsLocked(profile, metrics.thermalSeverity),
                 backendRuntimeStatus = resilientBackend.runtimeStatus.value,
                 deviceCapabilities = caps,
-                thermalState = thermalState
+                thermalState = thermalState,
+                runtimeCapabilities = computeRuntimeCapabilities(),
+                lastSessionInvalidation = resolvedInvalidation
             )
         }
 
@@ -594,16 +703,22 @@ class RuntimeOrchestrator(
                     lifecycleState = resilientBackend.lifecycleState.value,
                     backendRuntimeStatus = resilientBackend.runtimeStatus.value,
                     versionInfo = resilientBackend.versionInfo,
-                    capabilities = resilientBackend.capabilities
+                    capabilities = resilientBackend.capabilities,
+                    runtimeCapabilities = computeRuntimeCapabilities()
                 )
             }
             if (event is GenerationEvent.Completed) {
-                val saved = sessionManager.persistSession(
-                    backend = resilientBackend,
-                    threadId = threadId,
-                    fingerprint = fingerprint,
-                    maxTokens = contextSize
-                )
+                val saved = if (!event.wasStopped) {
+                    sessionManager.persistSessionWithSpec(
+                        backend = resilientBackend,
+                        threadId = threadId,
+                        spec = fpSpec,
+                        maxTokens = contextSize,
+                        turnCount = budget.keptTurns.size + 1
+                    )
+                } else {
+                    null
+                }
                 val postMetrics = resourceManager.liveMetrics()
                 _snapshot.update {
                     val postDecision = computeDecisionLocked(
@@ -620,7 +735,8 @@ class RuntimeOrchestrator(
                         modeThreadPreview = computeModePreviewsLocked(profile, postMetrics.thermalSeverity),
                         backendRuntimeStatus = resilientBackend.runtimeStatus.value,
                         versionInfo = resilientBackend.versionInfo,
-                        capabilities = resilientBackend.capabilities
+                        capabilities = resilientBackend.capabilities,
+                        runtimeCapabilities = computeRuntimeCapabilities()
                     )
                 }
             }
@@ -632,7 +748,8 @@ class RuntimeOrchestrator(
         _snapshot.update {
             it.copy(
                 lifecycleState = resilientBackend.lifecycleState.value,
-                backendRuntimeStatus = resilientBackend.runtimeStatus.value
+                backendRuntimeStatus = resilientBackend.runtimeStatus.value,
+                runtimeCapabilities = computeRuntimeCapabilities()
             )
         }
     }
@@ -645,6 +762,8 @@ class RuntimeOrchestrator(
                 activeModelFilePath = null
                 activeModelFileSizeBytes = 0L
                 activeModelHeader = null
+                activeModelRole = ModelCapabilityRole.UNKNOWN
+                activeModelRoleReason = null
             }
             val metrics = resourceManager.liveMetrics()
             val probe = _snapshot.value.vulkanCapabilities
@@ -660,20 +779,250 @@ class RuntimeOrchestrator(
                     gpuOffloadPlan = computeOffloadPlanLocked(metrics, probe),
                     npuCompatibilityReport = null,
                     deviceCapabilities = hardwareManager.getDeviceCapabilities(),
-                    mmapLifecycle = MmapLifecycleRegistry.snapshot.value
+                    mmapLifecycle = MmapLifecycleRegistry.snapshot.value,
+                    runtimeCapabilities = computeRuntimeCapabilities(),
+                    activeModelRole = ModelCapabilityRole.UNKNOWN,
+                    activeModelRoleReason = null,
+                    activeModelHeader = null
                 )
             }
+        }
+    }
+
+    fun isBusy(): Boolean {
+        val state = resilientBackend.lifecycleState.value
+        val snap = _snapshot.value
+        return operationMutex.isLocked ||
+            snap.calibrationProgress.running ||
+            snap.isBenchmarking ||
+            state is EngineLifecycleState.Generating ||
+            state is EngineLifecycleState.Benchmarking ||
+            state is EngineLifecycleState.LoadingModel ||
+            state is EngineLifecycleState.Unloading
+    }
+
+    suspend fun unloadModelIfIdle(): IdleUnloadResult {
+        val state = resilientBackend.lifecycleState.value
+        val snap = _snapshot.value
+        val calRunning = snap.calibrationProgress.running
+        val benchRunning = snap.isBenchmarking
+        val busy = operationMutex.isLocked ||
+            calRunning ||
+            benchRunning ||
+            state is EngineLifecycleState.Generating ||
+            state is EngineLifecycleState.Benchmarking ||
+            state is EngineLifecycleState.LoadingModel ||
+            state is EngineLifecycleState.Unloading
+        if (busy) {
+            val activeLabel = when {
+                calRunning -> "Calibration"
+                benchRunning -> "Benchmarking"
+                else -> state::class.simpleName
+            }
+            return IdleUnloadResult.Busy(
+                "Engine is currently busy ($activeLabel); retry unload when idle."
+            )
+        }
+        val prevId = synchronized(configLock) { activeModelId }
+            ?: (state as? EngineLifecycleState.Ready)?.modelId?.value
+        if (prevId == null) {
+            return IdleUnloadResult.NoModelLoaded
+        }
+        unloadModel()
+        return IdleUnloadResult.Unloaded(prevId)
+    }
+
+    suspend fun tokenizeText(text: String): IntArray {
+        if (resilientBackend.lifecycleState.value !is EngineLifecycleState.Ready) {
+            throw EngineError.UnsupportedCapability(
+                capability = "tokenization",
+                reason = "Load a local GGUF model before tokenizing text."
+            )
+        }
+        if (!computeRuntimeCapabilities().tokenization) {
+            throw EngineError.UnsupportedCapability(
+                capability = "tokenization",
+                reason = "Active backend (${resilientBackend.versionInfo.backendId}) does not expose tokenization."
+            )
+        }
+        return resilientBackend.tokenize(text)
+    }
+
+    suspend fun detokenizeTokens(tokens: IntArray): String {
+        if (resilientBackend.lifecycleState.value !is EngineLifecycleState.Ready) {
+            throw EngineError.UnsupportedCapability(
+                capability = "tokenization",
+                reason = "Load a local GGUF model before detokenizing tokens."
+            )
+        }
+        if (!computeRuntimeCapabilities().tokenization) {
+            throw EngineError.UnsupportedCapability(
+                capability = "tokenization",
+                reason = "Active backend (${resilientBackend.versionInfo.backendId}) does not expose detokenization."
+            )
+        }
+        if (tokens.isEmpty()) return ""
+        return resilientBackend.detokenize(tokens)
+    }
+
+    suspend fun runTokenizeRoundTrip(text: String): TokenizeRoundTripResult {
+        if (resilientBackend.lifecycleState.value !is EngineLifecycleState.Ready) {
+            throw EngineError.UnsupportedCapability(
+                capability = "tokenization",
+                reason = "Load a local GGUF model before running a tokenizer round-trip."
+            )
+        }
+        if (!computeRuntimeCapabilities().tokenization) {
+            throw EngineError.UnsupportedCapability(
+                capability = "tokenization",
+                reason = "Active backend (${resilientBackend.versionInfo.backendId}) does not support tokenization."
+            )
+        }
+        val startMs = System.currentTimeMillis()
+        val ids = resilientBackend.tokenize(text)
+        val decoded = if (ids.isEmpty()) "" else resilientBackend.detokenize(ids)
+        val elapsedMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+        return TokenizeRoundTripResult(
+            inputText = text,
+            tokenIds = ids,
+            decodedText = decoded,
+            tokenCount = ids.size,
+            elapsedMs = elapsedMs,
+            roundTripExact = decoded == text
+        )
+    }
+
+    suspend fun computeContextTokenBreakdown(
+        systemPrompt: String,
+        history: List<ChatTurn>,
+        userPrompt: String,
+        contextSize: Int
+    ): ContextTokenBreakdown {
+        val canTokenize = resilientBackend.lifecycleState.value is EngineLifecycleState.Ready &&
+            computeRuntimeCapabilities().tokenization
+        suspend fun measureTokens(text: String): Int {
+            if (text.isBlank()) return 0
+            if (canTokenize) {
+                val measured = runCatching { resilientBackend.tokenize(text).size }.getOrNull()
+                if (measured != null && measured > 0) return measured
+            }
+            return ((text.length + 3) / 4).coerceAtLeast(1)
+        }
+
+        val systemTokens = measureTokens(systemPrompt)
+        var historyTokens = 0
+        for (turn in history) {
+            if (turn.content.isBlank()) continue
+            historyTokens += measureTokens("${turn.role}: ${turn.content}") + 4
+        }
+        val userTokens = measureTokens(userPrompt)
+        val total = systemTokens + historyTokens + userTokens
+        return ContextTokenBreakdown(
+            systemPromptTokens = systemTokens,
+            historyTokens = historyTokens,
+            userPromptTokens = userTokens,
+            totalPromptTokens = total,
+            contextLimit = contextSize.coerceAtLeast(1),
+            availableGenerationTokens = (contextSize - total).coerceAtLeast(0)
+        )
+    }
+
+    suspend fun generateEmbedding(text: String): EmbeddingResult {
+        if (text.isBlank()) {
+            throw EngineError.GenerationFailed("Embedding input text cannot be blank.")
+        }
+        val preMetrics = resourceManager.liveMetrics()
+        val thermalAuto = synchronized(configLock) { autoThermalDownshift }
+        if (thermalAuto && preMetrics.thermalSeverity == ThermalSeverity.CRITICAL) {
+            throw EngineError.ThermalShutdown(
+                thermalStatus = preMetrics.thermalSeverity.statusCode,
+                reason = "Device is in CRITICAL thermal state; embedding inference paused."
+            )
+        }
+        val ready = resilientBackend.lifecycleState.value as? EngineLifecycleState.Ready
+            ?: throw EngineError.UnsupportedCapability(
+                capability = "embeddings",
+                reason = "Load a dedicated embedding GGUF model before generating embeddings."
+            )
+        val currentCaps = computeRuntimeCapabilities()
+        if (!currentCaps.embeddings) {
+            val (role, reason) = currentActiveRoleInfo()
+            val backendLabel = resilientBackend.activeBackendType().label
+            throw EngineError.UnsupportedCapability(
+                capability = "embeddings",
+                reason = reason ?: "Active model (${role.label}) on $backendLabel does not have embeddings enabled."
+            )
+        }
+
+        return operationMutex.withLock {
+            val postThermal = resourceManager.liveMetrics()
+            if (thermalAuto && postThermal.thermalSeverity == ThermalSeverity.CRITICAL) {
+                throw EngineError.ThermalShutdown(
+                    thermalStatus = postThermal.thermalSeverity.statusCode,
+                    reason = "Device is in CRITICAL thermal state; embedding inference paused."
+                )
+            }
+            val lockedReady = resilientBackend.lifecycleState.value as? EngineLifecycleState.Ready
+                ?: throw EngineError.UnsupportedCapability(
+                    capability = "embeddings",
+                    reason = "Model unloaded before embedding execution."
+                )
+            if (!computeRuntimeCapabilities().embeddings) {
+                val (role, reason) = currentActiveRoleInfo()
+                throw EngineError.UnsupportedCapability(
+                    capability = "embeddings",
+                    reason = reason ?: "Active model (${role.label}) does not support embeddings."
+                )
+            }
+            val startMs = System.currentTimeMillis()
+            val vec = resilientBackend.embed(text)
+            if (vec.isEmpty()) {
+                throw EngineError.UnsupportedCapability(
+                    capability = "embeddings",
+                    reason = "Native backend returned an empty embedding vector for ${lockedReady.config.displayName}."
+                )
+            }
+            var sumSq = 0.0
+            for (v in vec) {
+                val d = v.toDouble()
+                sumSq += d * d
+            }
+            EmbeddingResult(
+                vector = vec,
+                dimensions = vec.size,
+                l2Norm = sqrt(sumSq).toFloat(),
+                elapsedMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L),
+                modelId = lockedReady.modelId.value,
+                backendId = resilientBackend.versionInfo.backendId
+            )
         }
     }
 
     suspend fun runBenchmark(): BenchmarkResult = operationMutex.withLock {
         val preMetrics = resourceManager.liveMetrics()
         val thermalAuto = synchronized(configLock) { autoThermalDownshift }
-        if (thermalAuto && (preMetrics.thermalSeverity == ThermalSeverity.SEVERE ||
-                preMetrics.thermalSeverity == ThermalSeverity.CRITICAL)
-        ) {
+        if (thermalAuto && preMetrics.thermalSeverity == ThermalSeverity.CRITICAL) {
+            throw EngineError.ThermalShutdown(
+                thermalStatus = preMetrics.thermalSeverity.statusCode,
+                reason = "Benchmark stopped by Thermal Guard (CRITICAL). Wait for device to cool."
+            )
+        }
+        if (thermalAuto && preMetrics.thermalSeverity == ThermalSeverity.SEVERE) {
             throw EngineError.GenerationFailed(
                 "Benchmark paused by Thermal Guard (${preMetrics.thermalSeverity.label}). Wait for device to cool."
+            )
+        }
+        if (resilientBackend.lifecycleState.value !is EngineLifecycleState.Ready) {
+            throw EngineError.UnsupportedCapability(
+                capability = "benchmarking",
+                reason = "Load a compatible generative GGUF model before running benchmark."
+            )
+        }
+        if (!computeRuntimeCapabilities().benchmarking) {
+            val (role, reason) = currentActiveRoleInfo()
+            throw EngineError.UnsupportedCapability(
+                capability = "benchmarking",
+                reason = reason ?: "Active model (${role.label}) does not support generative benchmarking."
             )
         }
         _snapshot.update { it.copy(isBenchmarking = true) }
@@ -691,22 +1040,46 @@ class RuntimeOrchestrator(
                     lastBenchmark = result,
                     liveMetrics = resourceManager.liveMetrics(),
                     isBenchmarking = false,
-                    backendRuntimeStatus = resilientBackend.runtimeStatus.value
+                    backendRuntimeStatus = resilientBackend.runtimeStatus.value,
+                    runtimeCapabilities = computeRuntimeCapabilities()
                 )
             }
             result
+        } catch (e: CancellationException) {
+            _snapshot.update {
+                it.copy(
+                    lifecycleState = resilientBackend.lifecycleState.value,
+                    isBenchmarking = false,
+                    backendRuntimeStatus = resilientBackend.runtimeStatus.value,
+                    runtimeCapabilities = computeRuntimeCapabilities()
+                )
+            }
+            throw e
         } catch (e: EngineError) {
             _snapshot.update {
                 it.copy(
                     lifecycleState = resilientBackend.lifecycleState.value,
                     isBenchmarking = false,
-                    backendRuntimeStatus = resilientBackend.runtimeStatus.value
+                    backendRuntimeStatus = resilientBackend.runtimeStatus.value,
+                    runtimeCapabilities = computeRuntimeCapabilities()
                 )
             }
             throw e
         } catch (e: Exception) {
             _snapshot.update { it.copy(isBenchmarking = false) }
             throw e
+        }
+    }
+
+    suspend fun cancelBenchmark() {
+        resilientBackend.cancel()
+        _snapshot.update {
+            it.copy(
+                lifecycleState = resilientBackend.lifecycleState.value,
+                isBenchmarking = false,
+                backendRuntimeStatus = resilientBackend.runtimeStatus.value,
+                runtimeCapabilities = computeRuntimeCapabilities()
+            )
         }
     }
 
@@ -869,12 +1242,55 @@ class RuntimeOrchestrator(
     fun invalidateThreadSession(threadId: String) {
         sessionManager.invalidateThread(threadId)
         _snapshot.update { current ->
-            if (current.activeSessionCache?.threadId == threadId) {
-                current.copy(activeSessionCache = null, lastContextBudget = null)
+            current.copy(
+                activeSessionCache = if (current.activeSessionCache?.threadId == threadId) null else current.activeSessionCache,
+                lastContextBudget = if (current.activeSessionCache?.threadId == threadId) null else current.lastContextBudget,
+                lastSessionInvalidation = if (current.lastSessionInvalidation?.threadId == threadId) null else current.lastSessionInvalidation
+            )
+        }
+    }
+
+    fun clearSessionInvalidationNotice(threadId: String? = null) {
+        _snapshot.update { current ->
+            if (threadId == null || current.lastSessionInvalidation?.threadId == threadId) {
+                current.copy(lastSessionInvalidation = null)
             } else {
                 current
             }
         }
+    }
+
+    private fun buildSessionFingerprintSpec(
+        modelId: ModelId,
+        contextSize: Int,
+        systemPrompt: String
+    ): KvCacheFingerprintSpec {
+        val (header, filePath, fileSizeBytes) = synchronized(configLock) {
+            Triple(activeModelHeader, activeModelFilePath, activeModelFileSizeBytes)
+        }
+        val readyState = resilientBackend.lifecycleState.value as? EngineLifecycleState.Ready
+        val details = readyState?.modelDetails
+        val verifiedShaPrefix = filePath?.takeIf { it.isNotBlank() }?.let { path ->
+            runCatching {
+                DownloadCheckpointStore.readVerifiedManifest(File(path))?.actualSha256?.take(16)
+            }.getOrNull()
+        }
+        return sessionManager.buildFingerprintSpec(
+            modelId = modelId,
+            contextSize = contextSize,
+            systemPrompt = systemPrompt,
+            modelVersion = header?.modelVersion,
+            modelFileSizeBytes = fileSizeBytes,
+            modelSha256Prefix = verifiedShaPrefix,
+            ggufVersion = header?.ggufVersion,
+            architecture = header?.architecture ?: details?.architecture,
+            tokenizerModel = header?.tokenizerModel ?: details?.rawMetadata?.get("tokenizer.ggml.model"),
+            vocabSize = header?.vocabSize ?: details?.vocabSize,
+            chatTemplateSha256 = header?.chatTemplateSha256,
+            batchSize = readyState?.config?.batchSize ?: 512,
+            kvFormat = KvCacheFingerprintSpec.DEFAULT_KV_FORMAT,
+            backendType = resilientBackend.activeBackendType().name
+        )
     }
 
     fun syncBackendState() {
@@ -939,6 +1355,7 @@ class RuntimeOrchestrator(
             lastThermalEventNote = "CRITICAL thermal status: stopped active inference and released model memory."
             val metrics = resourceManager.liveMetrics()
             val caps = hardwareManager.getDeviceCapabilities()
+            val (role, reason) = currentActiveRoleInfo()
             _snapshot.update { current ->
                 current.copy(
                     lifecycleState = resilientBackend.lifecycleState.value,
@@ -949,7 +1366,10 @@ class RuntimeOrchestrator(
                         caps = caps,
                         metrics = metrics,
                         fallbackThreads = 1
-                    )
+                    ),
+                    runtimeCapabilities = computeRuntimeCapabilities(),
+                    activeModelRole = role,
+                    activeModelRoleReason = reason
                 )
             }
         }
@@ -958,6 +1378,7 @@ class RuntimeOrchestrator(
     private fun recomputeSchedulingSnapshot() {
         val metrics = resourceManager.liveMetrics()
         val caps = hardwareManager.getDeviceCapabilities()
+        val (role, reason) = currentActiveRoleInfo()
         _snapshot.update { current ->
             val profile = current.hardwareProfile
             val probe = profile?.vulkanCapabilities ?: current.vulkanCapabilities
@@ -979,7 +1400,11 @@ class RuntimeOrchestrator(
                     npuCapabilities = npuProbe,
                     npuCompatibilityReport = compatReport,
                     deviceCapabilities = caps,
-                    thermalState = thermalState
+                    thermalState = thermalState,
+                    runtimeCapabilities = computeRuntimeCapabilities(),
+                    activeModelRole = role,
+                    activeModelRoleReason = reason,
+                    activeModelHeader = synchronized(configLock) { activeModelHeader }
                 )
             } else {
                 val decision = computeDecisionLocked(profile, metrics.thermalSeverity, lastWorkload)
@@ -1003,7 +1428,11 @@ class RuntimeOrchestrator(
                     npuCapabilities = npuProbe,
                     npuCompatibilityReport = compatReport,
                     deviceCapabilities = caps,
-                    thermalState = thermalState
+                    thermalState = thermalState,
+                    runtimeCapabilities = computeRuntimeCapabilities(),
+                    activeModelRole = role,
+                    activeModelRoleReason = reason,
+                    activeModelHeader = synchronized(configLock) { activeModelHeader }
                 )
             }
         }

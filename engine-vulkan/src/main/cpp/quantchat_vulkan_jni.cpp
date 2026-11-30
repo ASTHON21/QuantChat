@@ -39,6 +39,18 @@ void clear_kv_cache_compat(Ctx*, ...) {
     // No-op fallback if symbol is absent
 }
 
+template <typename Ctx>
+auto query_kv_token_count_compat(Ctx* ctx, int32_t fallback_count, int)
+    -> decltype(llama_memory_seq_pos_max(llama_get_memory(ctx), 0), int32_t{}) {
+    llama_pos max_pos = llama_memory_seq_pos_max(llama_get_memory(ctx), 0);
+    return max_pos >= 0 ? static_cast<int32_t>(max_pos + 1) : 0;
+}
+
+template <typename Ctx>
+int32_t query_kv_token_count_compat(Ctx*, int32_t fallback_count, ...) {
+    return std::max<int32_t>(0, fallback_count);
+}
+
 struct VulkanContextHandle {
     llama_model* model = nullptr;
     llama_context* ctx = nullptr;
@@ -47,6 +59,7 @@ struct VulkanContextHandle {
     int32_t n_batch = 512;
     int32_t n_threads = 4;
     int32_t n_gpu_layers = 0;
+    int32_t last_kv_token_count = 0;
     std::atomic<bool> stop_requested{false};
     std::mutex op_mutex;
 
@@ -711,6 +724,7 @@ Java_com_quantchat_engine_vulkan_VulkanNativeBridge_nativeLaunchCompletion(
 
     llama_set_n_threads(handle->ctx, std::max(1, n_threads), std::max(1, n_threads));
     clear_kv_cache_compat(handle->ctx, 0);
+    handle->last_kv_token_count = 0;
 
     std::string prompt = jstring_to_std(env, prompt_jstr);
     int32_t max_toks = static_cast<int32_t>(prompt.size()) + 16;
@@ -753,6 +767,12 @@ Java_com_quantchat_engine_vulkan_VulkanNativeBridge_nativeLaunchCompletion(
     int32_t n_past = 0;
     const int32_t chunk_cap = std::max<int32_t>(64, handle->n_batch);
     for (int32_t offset = 0; offset < n_prompt; offset += chunk_cap) {
+        if (handle->stop_requested.load()) {
+            clear_kv_cache_compat(handle->ctx, 0);
+            handle->last_kv_token_count = 0;
+            llama_batch_ext_free(batch);
+            return 0;
+        }
         const int32_t chunk_len = std::min(chunk_cap, n_prompt - offset);
         llama_batch_ext_clear(batch);
         int32_t last_idx = -1;
@@ -775,6 +795,12 @@ Java_com_quantchat_engine_vulkan_VulkanNativeBridge_nativeLaunchCompletion(
             return -4;
         }
         n_past += chunk_len;
+        if (handle->stop_requested.load()) {
+            clear_kv_cache_compat(handle->ctx, 0);
+            handle->last_kv_token_count = 0;
+            llama_batch_ext_free(batch);
+            return 0;
+        }
     }
 
     auto sparams = llama_sampler_chain_default_params();
@@ -818,6 +844,8 @@ Java_com_quantchat_engine_vulkan_VulkanNativeBridge_nativeLaunchCompletion(
         }
         ++generated;
 
+        if (handle->stop_requested.load()) break;
+
         llama_batch_ext_clear(batch);
         const int32_t idx = llama_batch_ext_add_token(batch, 0, next_tok);
         if (idx < 0) {
@@ -834,8 +862,10 @@ Java_com_quantchat_engine_vulkan_VulkanNativeBridge_nativeLaunchCompletion(
             llama_batch_ext_free(batch);
             return -5;
         }
+        if (handle->stop_requested.load()) break;
     }
 
+    handle->last_kv_token_count = n_past;
     llama_sampler_free(sampler);
     llama_batch_ext_free(batch);
     return generated;
@@ -856,6 +886,23 @@ Java_com_quantchat_engine_vulkan_VulkanNativeBridge_nativeSaveSession(
 }
 
 JNIEXPORT jint JNICALL
+Java_com_quantchat_engine_vulkan_VulkanNativeBridge_nativeSaveSessionTokens(
+    JNIEnv* env,
+    jclass,
+    jlong handle_ptr,
+    jstring path_jstr
+) {
+    auto* handle = reinterpret_cast<VulkanContextHandle*>(handle_ptr);
+    if (handle == nullptr || handle->ctx == nullptr) return -1;
+    std::lock_guard<std::mutex> lock(handle->op_mutex);
+    std::string path = jstring_to_std(env, path_jstr);
+    if (!llama_state_save_file(handle->ctx, path.c_str(), nullptr, 0)) {
+        return -1;
+    }
+    return query_kv_token_count_compat(handle->ctx, handle->last_kv_token_count, 0);
+}
+
+JNIEXPORT jint JNICALL
 Java_com_quantchat_engine_vulkan_VulkanNativeBridge_nativeLoadSession(
     JNIEnv* env,
     jclass,
@@ -869,7 +916,9 @@ Java_com_quantchat_engine_vulkan_VulkanNativeBridge_nativeLoadSession(
     std::vector<llama_token> dummy(static_cast<size_t>(handle->n_ctx));
     size_t count_out = 0;
     bool ok = llama_state_load_file(handle->ctx, path.c_str(), dummy.data(), dummy.size(), &count_out);
-    return ok ? static_cast<jint>(count_out) : -1;
+    if (!ok) return -1;
+    handle->last_kv_token_count = static_cast<int32_t>(count_out);
+    return static_cast<jint>(count_out);
 }
 
 } // extern "C"

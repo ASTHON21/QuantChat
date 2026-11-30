@@ -7,6 +7,7 @@ import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.ActiveDownloadState
+import com.example.data.AppThemeMode
 import com.example.data.ChatMessage
 import com.example.data.ChatThread
 import com.example.data.CuratedModelsCatalog
@@ -23,13 +24,20 @@ import com.example.data.ModelFileArtifact
 import com.example.data.QuantRuntimeHost
 import com.example.data.local.ChatRepository
 import com.quantchat.engine.core.AcceleratorPreference
+import com.quantchat.engine.core.ChatTurn
+import com.quantchat.engine.core.ContextTokenBreakdown
 import com.quantchat.engine.core.CpuScheduleMode
+import com.quantchat.engine.core.EmbeddingResult
+import com.quantchat.engine.core.TokenizeRoundTripResult
 import com.quantchat.integration.BackgroundServicesStatus
 import com.quantchat.integration.LaunchAction
 import com.quantchat.integration.SystemIntegrationBridge
 import com.quantchat.model.StorageSpaceSnapshot
 import com.quantchat.resource.AdmissionDowngradeSuggestion
 import com.quantchat.resource.OrchestratorSnapshot
+import com.quantchat.server.AccessLogEntry
+import com.quantchat.server.LanNetworkPreflight
+import com.quantchat.server.LocalHttpServer
 import com.quantchat.server.LocalServerState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -65,6 +73,7 @@ class QuantTerminalViewModel(application: Application) : AndroidViewModel(applic
 
     val orchestratorSnapshot: StateFlow<OrchestratorSnapshot> = host.orchestratorSnapshot
     val localServerState: StateFlow<LocalServerState> = host.localServerState
+    val localServerAccessLogs: StateFlow<List<AccessLogEntry>> = host.localServerAccessLogs
     val backgroundServicesStatus: StateFlow<BackgroundServicesStatus> = host.backgroundServicesStatus
 
     val threads: StateFlow<List<ChatThread>> = host.allThreads
@@ -182,7 +191,6 @@ class QuantTerminalViewModel(application: Application) : AndroidViewModel(applic
             )
             val ready = runtimeState.value as? LocalRuntimeState.Ready
             if (ready != null && current.acceleratorPreference != preference) {
-                sessionManager.invalidateAll()
                 host.loadLocalModel(ready.file)
                 host.postSnackbar("Switched backend preference to ${preference.label} — remapping ${ready.file.displayFileName}...")
             } else {
@@ -191,7 +199,78 @@ class QuantTerminalViewModel(application: Application) : AndroidViewModel(applic
         }
     }
 
+    fun selectThemeMode(mode: AppThemeMode) {
+        viewModelScope.launch {
+            hfRepository.saveThemeMode(mode)
+        }
+    }
+
+    fun startLocalHttpServer(port: Int = LocalHttpServer.DEFAULT_PORT) =
+        host.startLocalHttpServer(port)
+
+    fun stopLocalHttpServer() = host.stopLocalHttpServer()
+
+    fun toggleLocalHttpServer(enabled: Boolean) = host.toggleLocalHttpServer(enabled)
+
+    fun updateLocalServerConfig(
+        port: Int,
+        lanEnabled: Boolean,
+        requireTokenOnLoopback: Boolean,
+        idleTimeoutMinutes: Int
+    ) = host.updateLocalServerConfig(
+        port = port,
+        lanEnabled = lanEnabled,
+        requireTokenOnLoopback = requireTokenOnLoopback,
+        idleTimeoutMinutes = idleTimeoutMinutes
+    )
+
+    fun rotateLocalServerToken() = host.rotateLocalServerToken()
+
+    fun clearLocalServerAccessLogs() = host.clearLocalServerAccessLogs()
+
+    fun resolveLanPreflight(): LanNetworkPreflight = host.resolveLanPreflight()
+
     fun runHardwareBenchmark() = host.runHardwareBenchmark()
+
+    fun cancelHardwareBenchmark() = host.cancelHardwareBenchmark()
+
+    suspend fun tokenizeText(text: String): IntArray = host.tokenizeText(text)
+
+    suspend fun detokenizeTokens(tokens: IntArray): String = host.detokenizeTokens(tokens)
+
+    suspend fun runTokenizeRoundTrip(text: String): TokenizeRoundTripResult =
+        host.runTokenizeRoundTrip(text)
+
+    suspend fun computeContextTokenBreakdown(
+        systemPrompt: String,
+        history: List<ChatTurn>,
+        userPrompt: String,
+        contextSize: Int = inferenceSettings.value.contextSize
+    ): ContextTokenBreakdown = host.computeContextTokenBreakdown(systemPrompt, history, userPrompt, contextSize)
+
+    suspend fun generateEmbedding(text: String): EmbeddingResult =
+        host.generateEmbedding(text)
+
+    suspend fun probeContextTokenBreakdown(probeText: String): ContextTokenBreakdown {
+        val settings = inferenceSettings.value
+        val activeThreadId = threads.value.firstOrNull()?.id
+        val historyTurns = activeThreadId?.let { tid ->
+            messagesByThread.value[tid].orEmpty()
+                .filter { !it.isError && !it.isStreaming }
+                .map { msg ->
+                    ChatTurn(
+                        role = if (msg.role == com.example.data.ChatRole.USER) "user" else "assistant",
+                        content = msg.text
+                    )
+                }
+        }.orEmpty()
+        return host.computeContextTokenBreakdown(
+            systemPrompt = settings.systemPrompt,
+            history = historyTurns,
+            userPrompt = probeText,
+            contextSize = settings.contextSize
+        )
+    }
 
     fun selectScheduleMode(mode: CpuScheduleMode) {
         viewModelScope.launch {
@@ -297,8 +376,17 @@ class QuantTerminalViewModel(application: Application) : AndroidViewModel(applic
                     timestampLabel = ChatRepository.formatTimestamp(now)
                 )
             )
-            host.postSnackbar("Messages cleared.")
+            host.postSnackbar("Messages & KV cache cleared.")
         }
+    }
+
+    fun resetThreadKvCache(threadId: String) {
+        orchestrator.invalidateThreadSession(threadId)
+        host.postSnackbar("KV cache cleared for this thread; next turn will rebuild.")
+    }
+
+    fun dismissSessionInvalidationNotice(threadId: String) {
+        orchestrator.clearSessionInvalidationNotice(threadId)
     }
 
     fun loadLocalModel(file: LocalWeightFile) = host.loadLocalModel(file)
@@ -340,9 +428,6 @@ class QuantTerminalViewModel(application: Application) : AndroidViewModel(applic
                 oldSettings.autoGpuLayerOffload != syncedSettings.autoGpuLayerOffload ||
                 (!syncedSettings.autoGpuLayerOffload && oldSettings.manualGpuLayers != syncedSettings.manualGpuLayers)
             val needsReload = oldSettings.contextSize != syncedSettings.contextSize || accelChanged
-            if (needsReload || oldSettings.systemPrompt != syncedSettings.systemPrompt) {
-                sessionManager.invalidateAll()
-            }
             val ready = runtimeState.value as? LocalRuntimeState.Ready
             if (needsReload && ready != null) {
                 host.loadLocalModel(ready.file)

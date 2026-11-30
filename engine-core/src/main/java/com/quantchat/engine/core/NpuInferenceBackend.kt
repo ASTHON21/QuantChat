@@ -57,6 +57,11 @@ class NpuInferenceBackend(
             )
         }
 
+    override val runtimeCapabilities: RuntimeCapabilities
+        get() = RuntimeCapabilities.UNLOADED_DEFAULT.copy(
+            npuOffload = capabilities.supportsNpuOffload
+        )
+
     private val _lifecycleState = MutableStateFlow<EngineLifecycleState>(
         EngineLifecycleState.Initialized(versionInfo, capabilities)
     )
