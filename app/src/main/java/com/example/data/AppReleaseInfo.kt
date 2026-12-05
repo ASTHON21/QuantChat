@@ -38,10 +38,22 @@ object AppReleaseInfo {
 
     val changelog: List<ReleaseChangelogEntry> = listOf(
         ReleaseChangelogEntry(
+            version = "v2.15.4.1",
+            buildNumber = 21,
+            date = "2026-12-04",
+            badge = "CURRENT",
+            highlights = listOf(
+                "KSP 2.3.6 CI Fix: Upgraded com.google.devtools.ksp (2.3.5 -> 2.3.6) and enabled -Djava.awt.headless=true to resolve headless AWT ApplicationManager NullPointerException during CI KSP tasks.",
+                "NativeLogFileManager Rotation & Flush Fix (:engine-core): Eliminated the background worker vs flushNowForExport() race and enforced line-boundary rotation inside writeLock so batched log bursts rotate deterministically.",
+                "Test Worker Memory & Failure Logging: Set 1536m maxHeapSize and full failed-test stacktrace logging for :app:testDebugUnitTest alongside 3GB Gradle daemon headroom for 7GB Linux CI runners.",
+                "GitHub Actions Node 24 & Artifact Diagnostics: Upgraded checkout@v6, setup-java@v5, setup-gradle@v6, upload-artifact@v6, and action-gh-release@v3, and added failure-triggered upload of JUnit HTML/XML test reports."
+            )
+        ),
+        ReleaseChangelogEntry(
             version = "v2.15.3.1",
             buildNumber = 20,
             date = "2026-12-01",
-            badge = "CURRENT",
+            badge = "RELEASED",
             highlights = listOf(
                 "Diagnostics = 3 (P8-C Application-Wide Integration): Automated event emission, operation_id correlation, and hardware/runtime metrics across Hardware/CPU, Vulkan GPU/CPU Failover, Memory (PEAK_MEMORY_MB + OOM guard), Thermal API, Inference Engine, Session KV manifests, Model/Download lifecycle, Local HTTP API/SSE, Android FGS/WorkManager/Application lifecycle, and Agent workflow correlation.",
                 "Urgent Immediate Persistence & Init Ordering Fix: Added DiagnosticController.recordImmediate for critical thermal shutdowns, OutOfMemoryError, GGUF verification failures, FGS timeouts/background blocks, and unclean prior process restarts; fixed QuantRuntimeHost property initialization ordering before QuantDiagnosticCoordinator construction.",

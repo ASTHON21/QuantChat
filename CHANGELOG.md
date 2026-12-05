@@ -1,5 +1,14 @@
 # Changelog
 
+## v2.15.4.1 (Build 21) - 2026-12-04
+
+### UI=2 · Core=15 · Diagnostics=4 · Security=1 — GitHub Actions CI Build, KSP2 & Test Observability Fix
+- **KSP2 Headless CI Fix (`gradle/libs.versions.toml`)**: Upgraded `com.google.devtools.ksp` from `2.3.5` to `2.3.6` (`google/ksp#2763`), eliminating the `AWT-EventQueue-0` `ApplicationManager.getApplication() is null` `NullPointerException` during headless Gradle/CI KSP execution.
+- **Gradle & Unit Test Memory/Observability (`gradle.properties` / `app/build.gradle.kts`)**: Added `-Djava.awt.headless=true` and balanced Gradle daemon heap (`-Xmx3g`) alongside forked `:app:testDebugUnitTest` `maxHeapSize = "1536m"` and full `FAILED` test exception/stacktrace stdout logging so Robolectric API 36 + Compose UI suites do not exhaust the default 512 MB worker heap.
+- **GitHub Actions Node 24 & Failure Diagnostics (`.github/workflows/build-apk.yml`)**: Migrated `actions/checkout@v6`, `actions/setup-java@v5`, `gradle/actions/setup-gradle@v6`, `actions/upload-artifact@v6`, and `softprops/action-gh-release@v3` onto Node 24-native runtimes, capped CI test workers (`--max-workers=2 --stacktrace`), and added automatic `if: failure()` upload of `app/build/reports/tests/` and `app/build/test-results/` artifacts.
+- **Native Log Rotation & Flush Race Fix (`:engine-core`, `NativeLogFileManager`)**: Replaced the channel-vs-flush race with an `ArrayDeque` + conflated wake signal and line-aware chunk rotation inside `writeLock`, ensuring high-rate bursts split cleanly at `maxFileBytes` instead of bypassing rotation during `flushNowForExport()`.
+- **Linux/VM Sysfs Regression Coverage (`Phase1SchedulingTest`)**: Added unit test coverage verifying uniform Linux VM `/sys/devices/system/cpu` sysfs layouts (missing `cpufreq`/`cpu_capacity` with non-core control directories) resolve cleanly without topology/scheduler errors.
+
 ## v2.15.3.1 (Build 20) - 2026-12-01
 
 ### UI=2 · Core=15 · Diagnostics=3 · Security=1 — P8-C Application-Wide Automated Diagnostics Integration

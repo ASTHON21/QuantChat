@@ -214,6 +214,41 @@ class Phase1SchedulingTest {
     }
 
     @Test
+    fun `cpu topology parser handles uniform Linux VM sysfs tree without cpufreq or capacity`() {
+        val tempRoot = createTempDirectory("sysfs_vm_cpu_test").toFile()
+        try {
+            File(tempRoot, "online").writeText("0-3\n")
+            listOf("cpuidle", "hotplug", "power", "smt", "vulnerabilities").forEach {
+                File(tempRoot, it).mkdirs()
+            }
+            for (id in 0..3) {
+                val cpuDir = File(tempRoot, "cpu$id")
+                File(cpuDir, "topology").mkdirs()
+                File(cpuDir, "topology/physical_package_id").writeText("0\n")
+            }
+
+            val summary = CpuTopologyParser.probeFromSysfs(cpuRoot = tempRoot, fallbackCoreCount = 4)
+            assertEquals(4, summary.totalCores)
+            assertEquals(4, summary.onlineCores)
+            assertFalse(summary.capacitySupported)
+            assertTrue(summary.sysfsRestricted)
+            assertEquals(4, summary.cores.size)
+            assertTrue(summary.cores.all { it.tier == CpuCoreTier.UNKNOWN && it.online })
+
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            val hw = HardwareCapabilityManager(context)
+            val rm = RuntimeResourceManager(hw)
+            val profile = buildFlagshipProfile(ThermalSeverity.NOMINAL).copy(cpuClusters = summary)
+            val candidates = rm.buildCalibrationCandidates(profile)
+            assertTrue(candidates.isNotEmpty())
+            assertTrue(candidates.all { it in 1..4 })
+            assertEquals(2, rm.resolveSchedulingDecision(profile, CpuScheduleMode.ECO).effectiveThreads)
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
     fun `resource manager resolves 4 modes thermal downshift and manual override correctly`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val hw = HardwareCapabilityManager(context)

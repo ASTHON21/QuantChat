@@ -5,7 +5,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -36,30 +35,22 @@ class NativeLogFileManager(
     workerDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) {
     private val scope = CoroutineScope(workerDispatcher + SupervisorJob())
+    private val queueLock = Any()
+    private val pendingQueue = ArrayDeque<String>()
     private val writeLock = Any()
     private val droppedLines = AtomicLong(0L)
+    @Volatile
+    private var closed = false
 
-    private val lineChannel = Channel<String>(
-        capacity = 512,
-        onBufferOverflow = BufferOverflow.DROP_OLDEST
-    ) {
-        droppedLines.incrementAndGet()
-    }
+    private val wakeSignal = Channel<Unit>(capacity = Channel.CONFLATED)
 
     init {
         if (!logDirectory.exists()) {
             logDirectory.mkdirs()
         }
         scope.launch {
-            val batch = ArrayList<String>(32)
-            for (first in lineChannel) {
-                batch.clear()
-                batch.add(first)
-                while (batch.size < 32) {
-                    val next = lineChannel.tryReceive().getOrNull() ?: break
-                    batch.add(next)
-                }
-                appendBatchSynchronized(batch)
+            for (@Suppress("UNUSED_VARIABLE") signal in wakeSignal) {
+                drainQueueAndWrite()
             }
         }
     }
@@ -90,34 +81,37 @@ class NativeLogFileManager(
                 append(" | det=").append(cleanDetails)
             }
         }
-        val sent = lineChannel.trySend(line)
-        if (!sent.isSuccess) {
-            droppedLines.incrementAndGet()
-            return false
-        }
-        return true
+        return enqueueLine(line)
     }
 
     fun tryLogNativeLine(rawLine: String): Boolean {
         val clean = DiagnosticPrivacyFilter.sanitizeText(rawLine, maxLength = 768)
         if (clean.isBlank()) return false
-        val sent = lineChannel.trySend(clean)
-        if (!sent.isSuccess) {
+        return enqueueLine(clean)
+    }
+
+    private fun enqueueLine(line: String): Boolean {
+        if (closed) {
             droppedLines.incrementAndGet()
             return false
         }
+        synchronized(queueLock) {
+            if (closed) {
+                droppedLines.incrementAndGet()
+                return false
+            }
+            if (pendingQueue.size >= MAX_BUFFERED_LINES) {
+                pendingQueue.removeFirst()
+                droppedLines.incrementAndGet()
+            }
+            pendingQueue.addLast(line)
+        }
+        wakeSignal.trySend(Unit)
         return true
     }
 
     suspend fun flushNowForExport(): List<File> = withContext(Dispatchers.IO) {
-        val pending = ArrayList<String>()
-        while (true) {
-            val next = lineChannel.tryReceive().getOrNull() ?: break
-            pending.add(next)
-        }
-        if (pending.isNotEmpty()) {
-            appendBatchSynchronized(pending)
-        }
+        drainQueueAndWrite()
         listLogFiles()
     }
 
@@ -180,6 +174,9 @@ class NativeLogFileManager(
 
     fun clearLogs() {
         synchronized(writeLock) {
+            synchronized(queueLock) {
+                pendingQueue.clear()
+            }
             listLogFiles().forEach { runCatching { it.delete() } }
         }
     }
@@ -187,28 +184,65 @@ class NativeLogFileManager(
     fun droppedLineCount(): Long = droppedLines.get()
 
     fun shutdown() {
-        lineChannel.close()
+        closed = true
+        wakeSignal.close()
         scope.cancel()
     }
 
-    private fun appendBatchSynchronized(lines: List<String>) {
-        if (lines.isEmpty()) return
+    private fun drainQueueAndWrite() {
         synchronized(writeLock) {
-            if (!logDirectory.exists()) {
-                logDirectory.mkdirs()
-            }
-            val activeFile = File(logDirectory, "${KOTLIN_PREFIX}0.log")
-            val payload = lines.joinToString(separator = "\n", postfix = "\n").toByteArray(Charsets.UTF_8)
-            val safeMaxBytes = maxFileBytes.coerceAtLeast(1024L)
-            if (activeFile.exists() && activeFile.length() + payload.size > safeMaxBytes) {
-                rotateLocked()
-            }
-            runCatching {
-                FileOutputStream(activeFile, true).use { fos ->
-                    fos.write(payload)
+            while (true) {
+                val batch = synchronized(queueLock) {
+                    if (pendingQueue.isEmpty()) {
+                        emptyList()
+                    } else {
+                        val taken = ArrayList<String>(pendingQueue.size.coerceAtMost(64))
+                        while (taken.size < 64 && pendingQueue.isNotEmpty()) {
+                            taken.add(pendingQueue.removeFirst())
+                        }
+                        taken
+                    }
                 }
+                if (batch.isEmpty()) break
+                appendBatchLocked(batch)
             }
         }
+    }
+
+    private fun appendBatchLocked(lines: List<String>) {
+        if (lines.isEmpty()) return
+        if (!logDirectory.exists()) {
+            logDirectory.mkdirs()
+        }
+        val activeFile = File(logDirectory, "${KOTLIN_PREFIX}0.log")
+        val safeMaxBytes = maxFileBytes.coerceAtLeast(1024L)
+        var currentLength = if (activeFile.exists()) activeFile.length() else 0L
+        val chunk = java.io.ByteArrayOutputStream()
+
+        fun flushChunk() {
+            if (chunk.size() == 0) return
+            val bytes = chunk.toByteArray()
+            chunk.reset()
+            runCatching {
+                FileOutputStream(activeFile, true).use { fos ->
+                    fos.write(bytes)
+                }
+                currentLength += bytes.size
+            }
+        }
+
+        for (line in lines) {
+            val lineBytes = (line + "\n").toByteArray(Charsets.UTF_8)
+            if (currentLength + chunk.size() + lineBytes.size > safeMaxBytes &&
+                (currentLength > 0L || chunk.size() > 0)
+            ) {
+                flushChunk()
+                rotateLocked()
+                currentLength = 0L
+            }
+            chunk.write(lineBytes)
+        }
+        flushChunk()
     }
 
     private fun rotateLocked() {
@@ -237,5 +271,6 @@ class NativeLogFileManager(
         const val CPP_PREFIX = "quantchat_cpp_"
         const val DEFAULT_MAX_FILE_BYTES = 512L * 1024L
         const val DEFAULT_MAX_ROTATED_FILES = 3
+        private const val MAX_BUFFERED_LINES = 512
     }
 }

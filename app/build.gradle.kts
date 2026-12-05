@@ -88,8 +88,16 @@ android {
       isIncludeAndroidResources = true
       all {
         it.dependsOn(prepareRobolectricSdk)
+        it.maxHeapSize = "1536m"
         it.systemProperty("robolectric.offline", "true")
         it.systemProperty("robolectric.dependency.dir", robolectricSdkDir.get().asFile.absolutePath)
+        it.testLogging {
+          events("failed")
+          exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+          showExceptions = true
+          showCauses = true
+          showStackTraces = true
+        }
       }
     }
   }

@@ -28,10 +28,10 @@ class VersionGovernanceAndSheetTest {
 
     @Test
     fun `AppReleaseInfo parses 4-segment version and aligns current changelog entry`() {
-        assertEquals("2.15.3.1", AppReleaseInfo.versionName)
-        assertEquals(20, AppReleaseInfo.versionCode)
+        assertEquals("2.15.4.1", AppReleaseInfo.versionName)
+        assertEquals(21, AppReleaseInfo.versionCode)
         assertEquals(
-            VersionAxesBreakdown(ui = 2, core = 15, diagnostics = 3, security = 1),
+            VersionAxesBreakdown(ui = 2, core = 15, diagnostics = 4, security = 1),
             AppReleaseInfo.versionAxes
         )
 
@@ -46,8 +46,8 @@ class VersionGovernanceAndSheetTest {
         )
 
         val current = AppReleaseInfo.changelog.first()
-        assertEquals("v2.15.3.1", current.version)
-        assertEquals(20, current.buildNumber)
+        assertEquals("v2.15.4.1", current.version)
+        assertEquals(21, current.buildNumber)
         assertEquals("CURRENT", current.badge)
     }
 
@@ -63,12 +63,12 @@ class VersionGovernanceAndSheetTest {
         composeRule.waitForIdle()
 
         composeRule.onNodeWithTag("app_version_sheet").assertIsDisplayed()
-        composeRule.onNodeWithText("Version 2.15.3.1 (Build 20)").assertIsDisplayed()
+        composeRule.onNodeWithText("Version 2.15.4.1 (Build 21)").assertIsDisplayed()
         composeRule.onNodeWithTag("version_axes_card").assertIsDisplayed()
         composeRule.onNodeWithTag("version_axis_ui").assertTextContains("UI")
         composeRule.onNodeWithTag("version_axis_ui").assertTextContains("2")
         composeRule.onNodeWithTag("version_axis_core").assertTextContains("15")
-        composeRule.onNodeWithTag("version_axis_diagnostics").assertTextContains("3")
+        composeRule.onNodeWithTag("version_axis_diagnostics").assertTextContains("4")
         composeRule.onNodeWithTag("version_axis_security").assertTextContains("1")
 
         composeRule.onNodeWithTag("close_version_sheet_button").performScrollTo().performClick()
