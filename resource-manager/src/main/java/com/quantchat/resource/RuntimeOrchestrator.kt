@@ -53,12 +53,15 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.sqrt
 
 data class OrchestratorSnapshot(
@@ -172,6 +175,24 @@ class RuntimeOrchestrator(
 
     private var emergencyThermalJob: Job? = null
 
+    private val peakMemoryMb = AtomicLong(0L)
+
+    @Volatile
+    private var diagnosticController: com.quantchat.diagnostics.DiagnosticController? = null
+
+    fun attachDiagnosticController(controller: com.quantchat.diagnostics.DiagnosticController?) {
+        diagnosticController = controller
+        resilientBackend.diagnosticController = controller
+        hardwareManager.diagnosticController = controller
+        sessionManager.diagnosticController = controller
+    }
+
+    private fun bindOperationContext(opCtx: com.quantchat.diagnostics.DiagnosticOperationContext?) {
+        resilientBackend.activeOperationContext = opCtx
+        hardwareManager.activeOperationContext = opCtx
+        sessionManager.activeOperationContext = opCtx
+    }
+
     private val _snapshot = MutableStateFlow(
         OrchestratorSnapshot(
             lifecycleState = resilientBackend.lifecycleState.value,
@@ -271,6 +292,20 @@ class RuntimeOrchestrator(
             this.calibratedOptimalThreads = calibratedOptimalThreads
             this.calibratedDeviceSignature = calibratedDeviceSignature
         }
+        diagnosticController?.record(
+            module = com.quantchat.diagnostics.DiagnosticSubsystem.CPU_MANAGER,
+            eventType = "schedule_config_updated",
+            severity = com.quantchat.diagnostics.DiagnosticSeverity.INFO,
+            result = com.quantchat.diagnostics.DiagnosticResult.PASS,
+            diagnosticDetails = mapOf(
+                "mode" to mode.name,
+                "auto_thermal_downshift" to autoThermalDownshift.toString(),
+                "manual_threads" to (manualThreadsOverride?.toString() ?: "auto"),
+                "calibrated_threads" to (calibratedOptimalThreads?.toString() ?: "none"),
+                "affinity_control_supported" to "false",
+                "frequency_control_supported" to "false"
+            )
+        )
         recomputeSchedulingSnapshot()
     }
 
@@ -289,9 +324,18 @@ class RuntimeOrchestrator(
     }
 
     suspend fun runVulkanSelfTest(): VulkanProbeResult {
-        val result = resilientBackend.probeVulkan()
-        refreshDiagnostics()
-        return result
+        val opCtx = diagnosticController?.beginOperation(
+            com.quantchat.diagnostics.DiagnosticSubsystem.GPU_VULKAN_BACKEND,
+            "vulkan_self_test"
+        )
+        bindOperationContext(opCtx)
+        return try {
+            val result = resilientBackend.probeVulkan()
+            refreshDiagnostics()
+            result
+        } finally {
+            bindOperationContext(null)
+        }
     }
 
     suspend fun runNpuProbe(): NpuProbeResult {
@@ -302,6 +346,7 @@ class RuntimeOrchestrator(
 
     suspend fun refreshDiagnostics(): DeviceHardwareProfile {
         val profile = hardwareManager.probeHardware(resilientBackend.capabilities)
+        recordLiveHardwareMetrics(profile.liveMetrics, operationId = null)
         val probe = profile.vulkanCapabilities ?: resilientBackend.lastProbeResult.value
         val npuProbe = profile.npuCapabilities
         val caps = hardwareManager.getDeviceCapabilities()
@@ -349,6 +394,100 @@ class RuntimeOrchestrator(
             )
         }
         return profile
+    }
+
+    private fun recordLiveHardwareMetrics(
+        metrics: LiveDeviceMetrics,
+        operationId: String?,
+        opCtx: com.quantchat.diagnostics.DiagnosticOperationContext? = null
+    ) {
+        val diagCtrl = diagnosticController ?: return
+        val mc = diagCtrl.metrics
+        val usedRamMb = metrics.processMemory?.effectiveProcessFootprintMb?.takeIf { it > 0L }
+            ?: (metrics.totalRamMb - metrics.availableRamMb).takeIf { it > 0L }
+        var currentPeakMb = peakMemoryMb.get()
+        if (usedRamMb != null && usedRamMb > 0L) {
+            currentPeakMb = peakMemoryMb.updateAndGet { prev -> maxOf(prev, usedRamMb) }
+            mc?.recordGauge(
+                metricId = com.quantchat.diagnostics.DiagnosticMetricId.MEMORY_USED_MB,
+                value = usedRamMb.toDouble(),
+                operationId = operationId
+            )
+            mc?.recordGauge(
+                metricId = com.quantchat.diagnostics.DiagnosticMetricId.PEAK_MEMORY_MB,
+                value = currentPeakMb.toDouble(),
+                operationId = operationId
+            )
+        }
+        if (metrics.lowMemory) {
+            diagCtrl.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.MEMORY_MANAGER,
+                eventType = "memory_pressure_detected",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.WARNING,
+                result = com.quantchat.diagnostics.DiagnosticResult.WARNING,
+                errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.INSUFFICIENT_MEMORY,
+                operationContext = opCtx,
+                diagnosticDetails = mapOf(
+                    "available_ram_mb" to metrics.availableRamMb.toString(),
+                    "total_ram_mb" to metrics.totalRamMb.toString(),
+                    "peak_memory_mb" to currentPeakMb.toString()
+                )
+            )
+        }
+        if (metrics.thermalSeverity != ThermalSeverity.UNAVAILABLE) {
+            mc?.recordGauge(
+                metricId = com.quantchat.diagnostics.DiagnosticMetricId.THERMAL_STATUS_CODE,
+                value = metrics.thermalSeverity.statusCode.toDouble(),
+                operationId = operationId,
+                tags = mapOf("severity" to metrics.thermalSeverity.name)
+            )
+        }
+        com.quantchat.hardware.CpuUtilizationSampler.samplePercent()?.let { cpuPct ->
+            mc?.recordGauge(
+                metricId = com.quantchat.diagnostics.DiagnosticMetricId.CPU_UTILIZATION_PCT,
+                value = cpuPct,
+                operationId = operationId
+            )
+        }
+    }
+
+    private fun recordMemorySnapshot(
+        phase: String,
+        metrics: LiveDeviceMetrics,
+        opCtx: com.quantchat.diagnostics.DiagnosticOperationContext?,
+        extraDetails: Map<String, String> = emptyMap()
+    ) {
+        val diagCtrl = diagnosticController ?: return
+        val footprintMb = metrics.processMemory?.effectiveProcessFootprintMb ?: 0L
+        val currentPeak = if (footprintMb > 0L) {
+            peakMemoryMb.updateAndGet { prev -> maxOf(prev, footprintMb) }
+        } else {
+            peakMemoryMb.get()
+        }
+        diagCtrl.record(
+            module = com.quantchat.diagnostics.DiagnosticSubsystem.MEMORY_MANAGER,
+            eventType = "memory_snapshot_$phase",
+            severity = if (metrics.lowMemory) {
+                com.quantchat.diagnostics.DiagnosticSeverity.WARNING
+            } else {
+                com.quantchat.diagnostics.DiagnosticSeverity.INFO
+            },
+            result = if (metrics.lowMemory) {
+                com.quantchat.diagnostics.DiagnosticResult.WARNING
+            } else {
+                com.quantchat.diagnostics.DiagnosticResult.PASS
+            },
+            operationContext = opCtx,
+            diagnosticDetails = buildMap {
+                put("available_ram_mb", metrics.availableRamMb.toString())
+                put("total_ram_mb", metrics.totalRamMb.toString())
+                put("process_footprint_mb", footprintMb.toString())
+                put("native_heap_mb", (metrics.processMemory?.nativeHeapAllocatedMb ?: 0L).toString())
+                put("peak_memory_mb", currentPeak.toString())
+                put("low_memory", metrics.lowMemory.toString())
+                putAll(extraDetails)
+            }
+        )
     }
 
     suspend fun inspectModelMetadata(diskFileName: String): GgufHeaderMetadata? =
@@ -421,7 +560,31 @@ class RuntimeOrchestrator(
         contextSize: Int,
         threads: Int
     ): ModelLoadOutcome = operationMutex.withLock {
+        val diagCtrl = diagnosticController
+        val opCtx = diagCtrl?.beginOperation(
+            module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+            operationName = "model_load",
+            metadata = mapOf("model_id" to modelId.value, "n_ctx" to contextSize.toString())
+        )
+        bindOperationContext(opCtx)
+        diagCtrl?.record(
+            module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+            eventType = "model_load_started",
+            severity = com.quantchat.diagnostics.DiagnosticSeverity.INFO,
+            result = com.quantchat.diagnostics.DiagnosticResult.NOT_TESTED,
+            operationContext = opCtx,
+            diagnosticDetails = mapOf("display_name" to displayName)
+        )
         if (MmapLifecycleRegistry.isWriteLocked(diskFile)) {
+            diagCtrl?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.MODEL_MANAGER,
+                eventType = "model_load_blocked_file_lock",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.WARNING,
+                result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.FILE_LOCK_CONTENTION,
+                operationContext = opCtx
+            )
+            bindOperationContext(null)
             throw EngineError.FileLocked(
                 fileName = displayName,
                 reason = "Model file is locked by an ongoing write or integrity check."
@@ -436,6 +599,16 @@ class RuntimeOrchestrator(
                 computeSha256 = false
             )
             if (!verification.isValid) {
+                diagCtrl?.recordImmediate(
+                    module = com.quantchat.diagnostics.DiagnosticSubsystem.MODEL_MANAGER,
+                    eventType = "model_verification_failed",
+                    severity = com.quantchat.diagnostics.DiagnosticSeverity.ERROR,
+                    result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                    errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.VERIFICATION_FAILED,
+                    operationContext = opCtx,
+                    diagnosticDetails = mapOf("verdict" to verification.verdict.name)
+                )
+                bindOperationContext(null)
                 throw EngineError.InvalidModelFormat(
                     fileName = displayName,
                     reason = verification.failureReason ?: "Model file failed integrity check (${verification.verdict.label})."
@@ -448,8 +621,19 @@ class RuntimeOrchestrator(
         val header = modelRegistry.inspectHeader(diskFile.name)
         val profile = _snapshot.value.hardwareProfile ?: hardwareManager.probeHardware(resilientBackend.capabilities)
         val live = resourceManager.liveMetrics()
+        recordLiveHardwareMetrics(live, opCtx?.operationId, opCtx)
+        recordMemorySnapshot("before", live, opCtx, mapOf("operation" to "model_load"))
         val thermalAuto = synchronized(configLock) { autoThermalDownshift }
         if (thermalAuto && live.thermalSeverity == ThermalSeverity.CRITICAL) {
+            diagCtrl?.recordImmediate(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.THERMAL_MANAGER,
+                eventType = "model_load_blocked_thermal",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.CRITICAL,
+                result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.THERMAL_SHUTDOWN,
+                operationContext = opCtx
+            )
+            bindOperationContext(null)
             throw EngineError.ThermalShutdown(
                 thermalStatus = live.thermalSeverity.statusCode,
                 reason = "Device is in CRITICAL thermal state; model loading is paused to protect hardware."
@@ -486,6 +670,19 @@ class RuntimeOrchestrator(
                     gpuOffloadPlan = candidateOffloadPlan
                 )
             }
+            diagCtrl?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.MEMORY_MANAGER,
+                eventType = "model_load_blocked_admission",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.WARNING,
+                result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.INSUFFICIENT_MEMORY,
+                operationContext = opCtx,
+                diagnosticDetails = mapOf(
+                    "estimated_mb" to admission.estimatedMemoryMb.toString(),
+                    "available_mb" to admission.availableMemoryMb.toString()
+                )
+            )
+            bindOperationContext(null)
             throw EngineError.InsufficientMemory(
                 requiredMb = admission.estimatedMemoryMb,
                 availableMb = admission.availableMemoryMb,
@@ -542,8 +739,68 @@ class RuntimeOrchestrator(
                 activeModelRole = resolvedRole
                 activeModelRoleReason = resolvedReason
             }
+            val loadDurationMs = opCtx?.elapsedMs() ?: 0L
+            val activeBackendName = resilientBackend.runtimeStatus.value.activeBackend.name
+            val plannedKvMb = admission.breakdown?.kvCacheMb ?: 0L
+            val plannedWeightsMb = admission.breakdown?.weightsMb ?: 0L
+            diagCtrl?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+                eventType = "model_load_completed",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.INFO,
+                result = com.quantchat.diagnostics.DiagnosticResult.PASS,
+                operationContext = opCtx,
+                durationMs = loadDurationMs,
+                diagnosticDetails = mapOf(
+                    "backend" to activeBackendName,
+                    "actual_backend" to activeBackendName,
+                    "gpu_layers" to resilientBackend.runtimeStatus.value.appliedGpuLayers.toString(),
+                    "role" to resolvedRole.name,
+                    "estimated_weights_mb" to plannedWeightsMb.toString(),
+                    "estimated_kv_mb" to plannedKvMb.toString()
+                )
+            )
+            diagCtrl?.metrics?.recordDuration(
+                metricId = com.quantchat.diagnostics.DiagnosticMetricId.MODEL_LOAD_DURATION_MS,
+                durationMs = loadDurationMs,
+                operationId = opCtx?.operationId,
+                tags = mapOf("backend" to activeBackendName)
+            )
+            if (plannedKvMb > 0L) {
+                diagCtrl?.metrics?.recordGauge(
+                    metricId = com.quantchat.diagnostics.DiagnosticMetricId.KV_CACHE_MEMORY_MB,
+                    value = plannedKvMb.toDouble(),
+                    operationId = opCtx?.operationId
+                )
+            }
             loaded
         } catch (t: Throwable) {
+            if (t is OutOfMemoryError) {
+                diagCtrl?.recordImmediate(
+                    module = com.quantchat.diagnostics.DiagnosticSubsystem.MEMORY_MANAGER,
+                    eventType = "memory_allocation_failed",
+                    severity = com.quantchat.diagnostics.DiagnosticSeverity.CRITICAL,
+                    result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                    errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.INSUFFICIENT_MEMORY,
+                    operationContext = opCtx,
+                    diagnosticDetails = mapOf(
+                        "model" to displayName,
+                        "error" to "OutOfMemoryError"
+                    )
+                )
+            }
+            diagCtrl?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+                eventType = "model_load_failed",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.ERROR,
+                result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                errorCode = if (t is EngineError.InsufficientMemory || t is OutOfMemoryError) {
+                    com.quantchat.diagnostics.DiagnosticErrorCode.INSUFFICIENT_MEMORY
+                } else {
+                    com.quantchat.diagnostics.DiagnosticErrorCode.NATIVE_RUNTIME_FAULT
+                },
+                operationContext = opCtx,
+                diagnosticDetails = mapOf("error" to (t.message ?: t::class.simpleName.orEmpty()))
+            )
             if (resilientBackend.lifecycleState.value !is EngineLifecycleState.Ready) {
                 synchronized(configLock) {
                     activeModelId = null
@@ -557,6 +814,18 @@ class RuntimeOrchestrator(
             throw t
         } finally {
             val postMetrics = resourceManager.liveMetrics()
+            recordLiveHardwareMetrics(postMetrics, opCtx?.operationId, opCtx)
+            recordMemorySnapshot(
+                phase = "after",
+                metrics = postMetrics,
+                opCtx = opCtx,
+                extraDetails = mapOf(
+                    "operation" to "model_load",
+                    "estimated_weights_mb" to (admission.breakdown?.weightsMb ?: 0L).toString(),
+                    "estimated_kv_mb" to (admission.breakdown?.kvCacheMb ?: 0L).toString()
+                )
+            )
+            bindOperationContext(null)
             val finalProbe = resilientBackend.lastProbeResult.value ?: probe
             val compatReport = computeCompatibilityReportLocked(npuProbe, finalProbe)
             val (role, reason) = currentActiveRoleInfo()
@@ -603,9 +872,27 @@ class RuntimeOrchestrator(
         maxTokens: Int,
         temperature: Float
     ): Flow<GenerationEvent> {
+        val diagCtrl = diagnosticController
+        val opCtx = diagCtrl?.beginOperation(
+            module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+            operationName = "inference_request",
+            metadata = mapOf("model_id" to modelId.value, "thread_id" to threadId)
+        )
+        bindOperationContext(opCtx)
+
         val currentCaps = computeRuntimeCapabilities()
         if (resilientBackend.lifecycleState.value is EngineLifecycleState.Ready && !currentCaps.chat) {
             val (role, reason) = currentActiveRoleInfo()
+            diagCtrl?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+                eventType = "inference_rejected_unsupported_role",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.WARNING,
+                result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.UNSUPPORTED_CAPABILITY,
+                operationContext = opCtx,
+                diagnosticDetails = mapOf("role" to role.name)
+            )
+            bindOperationContext(null)
             throw EngineError.UnsupportedCapability(
                 capability = "chat",
                 reason = reason ?: "Active model (${role.label}) does not support generative chat completions."
@@ -619,22 +906,42 @@ class RuntimeOrchestrator(
         val fingerprint = fpSpec.computeHash()
         val restoreOutcome = sessionManager.inspectAndRestoreSession(resilientBackend, threadId, fpSpec)
         val restored = restoreOutcome.metadata
-        if (restoreOutcome.invalidation != null) {
+        val invalidation = restoreOutcome.invalidation
+        if (invalidation != null) {
             _snapshot.update { current ->
-                current.copy(lastSessionInvalidation = restoreOutcome.invalidation)
+                current.copy(lastSessionInvalidation = invalidation)
             }
         }
-        val budget = sessionManager.prepareContextAndBudget(
-            backend = resilientBackend,
-            threadId = threadId,
-            fingerprint = fingerprint,
-            systemPrompt = systemPrompt,
-            history = history,
-            userPrompt = userPrompt,
-            modelFamilyHint = modelFamilyHint,
-            contextSize = contextSize,
-            maxOutputTokens = maxTokens
-        ).copy(kvCacheHit = restored != null)
+        val budget = try {
+            sessionManager.prepareContextAndBudget(
+                backend = resilientBackend,
+                threadId = threadId,
+                fingerprint = fingerprint,
+                systemPrompt = systemPrompt,
+                history = history,
+                userPrompt = userPrompt,
+                modelFamilyHint = modelFamilyHint,
+                contextSize = contextSize,
+                maxOutputTokens = maxTokens
+            ).copy(kvCacheHit = restored != null)
+        } catch (t: Throwable) {
+            val errCode = if (t is EngineError.ContextOverflow) {
+                com.quantchat.diagnostics.DiagnosticErrorCode.CONTEXT_OVERFLOW
+            } else {
+                com.quantchat.diagnostics.DiagnosticErrorCode.INTERNAL_EXCEPTION
+            }
+            diagCtrl?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.SESSION_MANAGER,
+                eventType = "context_budget_failed",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.WARNING,
+                result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                errorCode = errCode,
+                operationContext = opCtx,
+                diagnosticDetails = mapOf("reason" to (t.message ?: t::class.simpleName.orEmpty()))
+            )
+            bindOperationContext(null)
+            throw t
+        }
 
         val workload = resourceManager.classifyWorkload(
             promptChars = userPrompt.length,
@@ -643,8 +950,19 @@ class RuntimeOrchestrator(
             contextSize = contextSize
         )
         val metrics = resourceManager.liveMetrics()
+        recordLiveHardwareMetrics(metrics, opCtx?.operationId, opCtx)
+        recordMemorySnapshot("before", metrics, opCtx, mapOf("operation" to "inference_request"))
         val thermalAuto = synchronized(configLock) { autoThermalDownshift }
         if (thermalAuto && metrics.thermalSeverity == ThermalSeverity.CRITICAL) {
+            diagCtrl?.recordImmediate(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.THERMAL_MANAGER,
+                eventType = "inference_blocked_thermal",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.CRITICAL,
+                result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.THERMAL_SHUTDOWN,
+                operationContext = opCtx
+            )
+            bindOperationContext(null)
             throw EngineError.ThermalShutdown(
                 thermalStatus = metrics.thermalSeverity.statusCode,
                 reason = "Inference stopped: device reached CRITICAL thermal status."
@@ -684,6 +1002,22 @@ class RuntimeOrchestrator(
             )
         }
 
+        val activeBackendAtStart = resilientBackend.runtimeStatus.value.activeBackend.name
+        diagCtrl?.record(
+            module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+            eventType = "inference_started",
+            severity = com.quantchat.diagnostics.DiagnosticSeverity.INFO,
+            result = com.quantchat.diagnostics.DiagnosticResult.NOT_TESTED,
+            operationContext = opCtx,
+            diagnosticDetails = mapOf(
+                "backend" to activeBackendAtStart,
+                "actual_backend" to activeBackendAtStart,
+                "threads" to decision.effectiveThreads.toString(),
+                "prompt_tokens" to budget.promptTokens.toString(),
+                "kept_turns" to budget.keptTurns.size.toString()
+            )
+        )
+
         val request = GenerationRequest(
             modelId = modelId,
             sessionId = restored?.sessionId,
@@ -697,7 +1031,45 @@ class RuntimeOrchestrator(
             threadPriority = decision.priorityHint
         )
 
+        val streamStartMs = System.currentTimeMillis()
+        var firstTokenRecorded = false
+
         return resilientBackend.generate(request).onEach { event ->
+            val currentBackendName = resilientBackend.runtimeStatus.value.activeBackend.name
+            if (event is GenerationEvent.TokenDelta && !firstTokenRecorded) {
+                firstTokenRecorded = true
+                val ttftMs = (System.currentTimeMillis() - streamStartMs).coerceAtLeast(1L)
+                val prefillTps = if (budget.promptTokens > 0 && ttftMs > 0L) {
+                    (budget.promptTokens.toDouble() * 1000.0) / ttftMs.toDouble()
+                } else {
+                    0.0
+                }
+                diagCtrl?.metrics?.recordDuration(
+                    metricId = com.quantchat.diagnostics.DiagnosticMetricId.TIME_TO_FIRST_TOKEN_MS,
+                    durationMs = ttftMs,
+                    operationId = opCtx?.operationId
+                )
+                if (prefillTps > 0.0) {
+                    diagCtrl?.metrics?.recordGauge(
+                        metricId = com.quantchat.diagnostics.DiagnosticMetricId.PROMPT_PROCESSING_TPS,
+                        value = prefillTps,
+                        operationId = opCtx?.operationId
+                    )
+                }
+                diagCtrl?.record(
+                    module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+                    eventType = "prompt_processed",
+                    severity = com.quantchat.diagnostics.DiagnosticSeverity.INFO,
+                    result = com.quantchat.diagnostics.DiagnosticResult.PASS,
+                    operationContext = opCtx,
+                    durationMs = ttftMs,
+                    diagnosticDetails = mapOf(
+                        "prompt_tokens" to budget.promptTokens.toString(),
+                        "ttft_ms" to ttftMs.toString(),
+                        "actual_backend" to currentBackendName
+                    )
+                )
+            }
             _snapshot.update {
                 it.copy(
                     lifecycleState = resilientBackend.lifecycleState.value,
@@ -720,6 +1092,46 @@ class RuntimeOrchestrator(
                     null
                 }
                 val postMetrics = resourceManager.liveMetrics()
+                recordLiveHardwareMetrics(postMetrics, opCtx?.operationId, opCtx)
+                recordMemorySnapshot("after", postMetrics, opCtx, mapOf("operation" to "inference_request"))
+                if (event.tokensPerSecond > 0f) {
+                    diagCtrl?.metrics?.recordGauge(
+                        metricId = com.quantchat.diagnostics.DiagnosticMetricId.GENERATION_TPS,
+                        value = event.tokensPerSecond.toDouble(),
+                        operationId = opCtx?.operationId
+                    )
+                }
+                if (saved != null) {
+                    val cacheBytes = File(saved.cacheFilePath).takeIf { it.exists() }?.length()
+                    if (cacheBytes != null && cacheBytes > 0L) {
+                        diagCtrl?.metrics?.recordGauge(
+                            metricId = com.quantchat.diagnostics.DiagnosticMetricId.KV_CACHE_MEMORY_MB,
+                            value = cacheBytes.toDouble() / (1024.0 * 1024.0),
+                            operationId = opCtx?.operationId
+                        )
+                    }
+                }
+                diagCtrl?.record(
+                    module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+                    eventType = if (event.wasStopped) "inference_stopped" else "inference_completed",
+                    severity = com.quantchat.diagnostics.DiagnosticSeverity.INFO,
+                    result = if (event.wasStopped) com.quantchat.diagnostics.DiagnosticResult.RECOVERED else com.quantchat.diagnostics.DiagnosticResult.PASS,
+                    errorCode = if (event.wasStopped) com.quantchat.diagnostics.DiagnosticErrorCode.OPERATION_CANCELLED else com.quantchat.diagnostics.DiagnosticErrorCode.NONE,
+                    operationContext = opCtx,
+                    durationMs = event.elapsedMs,
+                    diagnosticDetails = mapOf(
+                        "tokens_generated" to event.tokenCount.toString(),
+                        "backend" to currentBackendName,
+                        "actual_backend" to currentBackendName,
+                        "generation_tps" to event.tokensPerSecond.toString(),
+                        "peak_memory_mb" to peakMemoryMb.get().toString()
+                    )
+                )
+                diagCtrl?.metrics?.incrementCounter(
+                    counterName = "inference_completions_total",
+                    module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+                    operationId = opCtx?.operationId
+                )
                 _snapshot.update {
                     val postDecision = computeDecisionLocked(
                         profile = profile,
@@ -740,6 +1152,40 @@ class RuntimeOrchestrator(
                     )
                 }
             }
+        }.catch { err ->
+            val currentBackendName = resilientBackend.runtimeStatus.value.activeBackend.name
+            if (err is CancellationException || err is EngineError.Cancelled) {
+                diagCtrl?.record(
+                    module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+                    eventType = "inference_cancelled",
+                    severity = com.quantchat.diagnostics.DiagnosticSeverity.INFO,
+                    result = com.quantchat.diagnostics.DiagnosticResult.RECOVERED,
+                    errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.OPERATION_CANCELLED,
+                    operationContext = opCtx,
+                    diagnosticDetails = mapOf("actual_backend" to currentBackendName)
+                )
+            } else {
+                val errCode = when (err) {
+                    is EngineError.ThermalShutdown -> com.quantchat.diagnostics.DiagnosticErrorCode.THERMAL_SHUTDOWN
+                    is EngineError.ContextOverflow -> com.quantchat.diagnostics.DiagnosticErrorCode.CONTEXT_OVERFLOW
+                    else -> com.quantchat.diagnostics.DiagnosticErrorCode.GENERATION_FAILED
+                }
+                diagCtrl?.record(
+                    module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+                    eventType = "inference_failed",
+                    severity = com.quantchat.diagnostics.DiagnosticSeverity.ERROR,
+                    result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                    errorCode = errCode,
+                    operationContext = opCtx,
+                    diagnosticDetails = mapOf(
+                        "actual_backend" to currentBackendName,
+                        "error" to (err.message ?: err::class.simpleName.orEmpty())
+                    )
+                )
+            }
+            throw err
+        }.onCompletion {
+            bindOperationContext(null)
         }
     }
 
@@ -756,35 +1202,58 @@ class RuntimeOrchestrator(
 
     suspend fun unloadModel() {
         operationMutex.withLock {
-            resilientBackend.unload()
-            synchronized(configLock) {
-                activeModelId = null
-                activeModelFilePath = null
-                activeModelFileSizeBytes = 0L
-                activeModelHeader = null
-                activeModelRole = ModelCapabilityRole.UNKNOWN
-                activeModelRoleReason = null
-            }
-            val metrics = resourceManager.liveMetrics()
-            val probe = _snapshot.value.vulkanCapabilities
-            _snapshot.update {
-                it.copy(
-                    lifecycleState = resilientBackend.lifecycleState.value,
-                    versionInfo = resilientBackend.versionInfo,
-                    capabilities = resilientBackend.capabilities,
-                    activeSessionCache = null,
-                    lastContextBudget = null,
-                    liveMetrics = metrics,
-                    backendRuntimeStatus = resilientBackend.runtimeStatus.value,
-                    gpuOffloadPlan = computeOffloadPlanLocked(metrics, probe),
-                    npuCompatibilityReport = null,
-                    deviceCapabilities = hardwareManager.getDeviceCapabilities(),
-                    mmapLifecycle = MmapLifecycleRegistry.snapshot.value,
-                    runtimeCapabilities = computeRuntimeCapabilities(),
-                    activeModelRole = ModelCapabilityRole.UNKNOWN,
-                    activeModelRoleReason = null,
+            val diagCtrl = diagnosticController
+            val prevModel = synchronized(configLock) { activeModelId } ?: "none"
+            val opCtx = diagCtrl?.beginOperation(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+                operationName = "model_unload",
+                metadata = mapOf("model_id" to prevModel)
+            )
+            bindOperationContext(opCtx)
+            val preMetrics = resourceManager.liveMetrics()
+            recordMemorySnapshot("before", preMetrics, opCtx, mapOf("operation" to "model_unload"))
+            try {
+                resilientBackend.unload()
+                synchronized(configLock) {
+                    activeModelId = null
+                    activeModelFilePath = null
+                    activeModelFileSizeBytes = 0L
                     activeModelHeader = null
+                    activeModelRole = ModelCapabilityRole.UNKNOWN
+                    activeModelRoleReason = null
+                }
+                val metrics = resourceManager.liveMetrics()
+                recordLiveHardwareMetrics(metrics, opCtx?.operationId, opCtx)
+                recordMemorySnapshot("after", metrics, opCtx, mapOf("operation" to "model_unload"))
+                diagCtrl?.record(
+                    module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+                    eventType = "model_unload_completed",
+                    severity = com.quantchat.diagnostics.DiagnosticSeverity.INFO,
+                    result = com.quantchat.diagnostics.DiagnosticResult.PASS,
+                    operationContext = opCtx
                 )
+                val probe = _snapshot.value.vulkanCapabilities
+                _snapshot.update {
+                    it.copy(
+                        lifecycleState = resilientBackend.lifecycleState.value,
+                        versionInfo = resilientBackend.versionInfo,
+                        capabilities = resilientBackend.capabilities,
+                        activeSessionCache = null,
+                        lastContextBudget = null,
+                        liveMetrics = metrics,
+                        backendRuntimeStatus = resilientBackend.runtimeStatus.value,
+                        gpuOffloadPlan = computeOffloadPlanLocked(metrics, probe),
+                        npuCompatibilityReport = null,
+                        deviceCapabilities = hardwareManager.getDeviceCapabilities(),
+                        mmapLifecycle = MmapLifecycleRegistry.snapshot.value,
+                        runtimeCapabilities = computeRuntimeCapabilities(),
+                        activeModelRole = ModelCapabilityRole.UNKNOWN,
+                        activeModelRoleReason = null,
+                        activeModelHeader = null
+                    )
+                }
+            } finally {
+                bindOperationContext(null)
             }
         }
     }
@@ -833,36 +1302,122 @@ class RuntimeOrchestrator(
     }
 
     suspend fun tokenizeText(text: String): IntArray {
+        val diagCtrl = diagnosticController
+        val opCtx = diagCtrl?.beginOperation(com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE, "tokenize")
         if (resilientBackend.lifecycleState.value !is EngineLifecycleState.Ready) {
+            diagCtrl?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+                eventType = "tokenization_failed",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.WARNING,
+                result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.NOT_INITIALIZED,
+                operationContext = opCtx
+            )
             throw EngineError.UnsupportedCapability(
                 capability = "tokenization",
                 reason = "Load a local GGUF model before tokenizing text."
             )
         }
         if (!computeRuntimeCapabilities().tokenization) {
+            diagCtrl?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+                eventType = "tokenization_failed",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.WARNING,
+                result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.UNSUPPORTED_CAPABILITY,
+                operationContext = opCtx
+            )
             throw EngineError.UnsupportedCapability(
                 capability = "tokenization",
                 reason = "Active backend (${resilientBackend.versionInfo.backendId}) does not expose tokenization."
             )
         }
-        return resilientBackend.tokenize(text)
+        return try {
+            val tokens = resilientBackend.tokenize(text)
+            diagCtrl?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+                eventType = "tokenization_completed",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.DEBUG,
+                result = com.quantchat.diagnostics.DiagnosticResult.PASS,
+                operationContext = opCtx,
+                diagnosticDetails = mapOf(
+                    "token_count" to tokens.size.toString(),
+                    "actual_backend" to resilientBackend.runtimeStatus.value.activeBackend.name
+                )
+            )
+            tokens
+        } catch (t: Throwable) {
+            diagCtrl?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+                eventType = "tokenization_failed",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.ERROR,
+                result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.NATIVE_RUNTIME_FAULT,
+                operationContext = opCtx,
+                diagnosticDetails = mapOf("error" to (t.message ?: t::class.simpleName.orEmpty()))
+            )
+            throw t
+        }
     }
 
     suspend fun detokenizeTokens(tokens: IntArray): String {
+        val diagCtrl = diagnosticController
+        val opCtx = diagCtrl?.beginOperation(com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE, "detokenize")
         if (resilientBackend.lifecycleState.value !is EngineLifecycleState.Ready) {
+            diagCtrl?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+                eventType = "detokenization_failed",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.WARNING,
+                result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.NOT_INITIALIZED,
+                operationContext = opCtx
+            )
             throw EngineError.UnsupportedCapability(
                 capability = "tokenization",
                 reason = "Load a local GGUF model before detokenizing tokens."
             )
         }
         if (!computeRuntimeCapabilities().tokenization) {
+            diagCtrl?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+                eventType = "detokenization_failed",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.WARNING,
+                result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.UNSUPPORTED_CAPABILITY,
+                operationContext = opCtx
+            )
             throw EngineError.UnsupportedCapability(
                 capability = "tokenization",
                 reason = "Active backend (${resilientBackend.versionInfo.backendId}) does not expose detokenization."
             )
         }
         if (tokens.isEmpty()) return ""
-        return resilientBackend.detokenize(tokens)
+        return try {
+            val decoded = resilientBackend.detokenize(tokens)
+            diagCtrl?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+                eventType = "detokenization_completed",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.DEBUG,
+                result = com.quantchat.diagnostics.DiagnosticResult.PASS,
+                operationContext = opCtx,
+                diagnosticDetails = mapOf(
+                    "token_count" to tokens.size.toString(),
+                    "decoded_length" to decoded.length.toString()
+                )
+            )
+            decoded
+        } catch (t: Throwable) {
+            diagCtrl?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+                eventType = "detokenization_failed",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.ERROR,
+                result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.NATIVE_RUNTIME_FAULT,
+                operationContext = opCtx,
+                diagnosticDetails = mapOf("error" to (t.message ?: t::class.simpleName.orEmpty()))
+            )
+            throw t
+        }
     }
 
     suspend fun runTokenizeRoundTrip(text: String): TokenizeRoundTripResult {
@@ -878,10 +1433,25 @@ class RuntimeOrchestrator(
                 reason = "Active backend (${resilientBackend.versionInfo.backendId}) does not support tokenization."
             )
         }
+        val diagCtrl = diagnosticController
+        val opCtx = diagCtrl?.beginOperation(com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE, "tokenize_round_trip")
         val startMs = System.currentTimeMillis()
         val ids = resilientBackend.tokenize(text)
         val decoded = if (ids.isEmpty()) "" else resilientBackend.detokenize(ids)
         val elapsedMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+        diagCtrl?.record(
+            module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+            eventType = "tokenization_round_trip_completed",
+            severity = com.quantchat.diagnostics.DiagnosticSeverity.INFO,
+            result = com.quantchat.diagnostics.DiagnosticResult.PASS,
+            operationContext = opCtx,
+            durationMs = elapsedMs,
+            diagnosticDetails = mapOf(
+                "token_count" to ids.size.toString(),
+                "exact" to (decoded == text).toString(),
+                "actual_backend" to resilientBackend.runtimeStatus.value.activeBackend.name
+            )
+        )
         return TokenizeRoundTripResult(
             inputText = text,
             tokenIds = ids,
@@ -974,27 +1544,56 @@ class RuntimeOrchestrator(
                     reason = reason ?: "Active model (${role.label}) does not support embeddings."
                 )
             }
-            val startMs = System.currentTimeMillis()
-            val vec = resilientBackend.embed(text)
-            if (vec.isEmpty()) {
-                throw EngineError.UnsupportedCapability(
-                    capability = "embeddings",
-                    reason = "Native backend returned an empty embedding vector for ${lockedReady.config.displayName}."
+            val diagCtrl = diagnosticController
+            val opCtx = diagCtrl?.beginOperation(com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE, "embedding_request")
+            bindOperationContext(opCtx)
+            try {
+                val startMs = System.currentTimeMillis()
+                val vec = resilientBackend.embed(text)
+                if (vec.isEmpty()) {
+                    diagCtrl?.record(
+                        module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+                        eventType = "embedding_failed",
+                        severity = com.quantchat.diagnostics.DiagnosticSeverity.WARNING,
+                        result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                        errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.UNSUPPORTED_CAPABILITY,
+                        operationContext = opCtx,
+                        diagnosticDetails = mapOf("reason" to "empty_vector")
+                    )
+                    throw EngineError.UnsupportedCapability(
+                        capability = "embeddings",
+                        reason = "Native backend returned an empty embedding vector for ${lockedReady.config.displayName}."
+                    )
+                }
+                var sumSq = 0.0
+                for (v in vec) {
+                    val d = v.toDouble()
+                    sumSq += d * d
+                }
+                val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                diagCtrl?.record(
+                    module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+                    eventType = "embedding_completed",
+                    severity = com.quantchat.diagnostics.DiagnosticSeverity.INFO,
+                    result = com.quantchat.diagnostics.DiagnosticResult.PASS,
+                    operationContext = opCtx,
+                    durationMs = elapsed,
+                    diagnosticDetails = mapOf(
+                        "dimensions" to vec.size.toString(),
+                        "actual_backend" to resilientBackend.runtimeStatus.value.activeBackend.name
+                    )
                 )
+                EmbeddingResult(
+                    vector = vec,
+                    dimensions = vec.size,
+                    l2Norm = sqrt(sumSq).toFloat(),
+                    elapsedMs = elapsed,
+                    modelId = lockedReady.modelId.value,
+                    backendId = resilientBackend.versionInfo.backendId
+                )
+            } finally {
+                bindOperationContext(null)
             }
-            var sumSq = 0.0
-            for (v in vec) {
-                val d = v.toDouble()
-                sumSq += d * d
-            }
-            EmbeddingResult(
-                vector = vec,
-                dimensions = vec.size,
-                l2Norm = sqrt(sumSq).toFloat(),
-                elapsedMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L),
-                modelId = lockedReady.modelId.value,
-                backendId = resilientBackend.versionInfo.backendId
-            )
         }
     }
 
@@ -1025,14 +1624,41 @@ class RuntimeOrchestrator(
                 reason = reason ?: "Active model (${role.label}) does not support generative benchmarking."
             )
         }
+        val diagCtrl = diagnosticController
+        val opCtx = diagCtrl?.beginOperation(com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE, "benchmark")
+        bindOperationContext(opCtx)
         _snapshot.update { it.copy(isBenchmarking = true) }
         try {
             val activeThreads = _snapshot.value.schedulingDecision?.effectiveThreads
                 ?: _snapshot.value.recommendedThreads
+            diagCtrl?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+                eventType = "benchmark_started",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.INFO,
+                result = com.quantchat.diagnostics.DiagnosticResult.NOT_TESTED,
+                operationContext = opCtx,
+                diagnosticDetails = mapOf(
+                    "threads" to activeThreads.toString(),
+                    "actual_backend" to resilientBackend.runtimeStatus.value.activeBackend.name
+                )
+            )
             val result = resilientBackend.benchmarkWithThreads(
                 threads = activeThreads,
                 prefillTokens = 64,
                 decodeTokens = 24
+            )
+            diagCtrl?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+                eventType = "benchmark_completed",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.INFO,
+                result = com.quantchat.diagnostics.DiagnosticResult.PASS,
+                operationContext = opCtx,
+                durationMs = result.elapsedMs,
+                diagnosticDetails = mapOf(
+                    "prefill_tps" to result.prefillTokensPerSec.toString(),
+                    "decode_tps" to result.decodeTokensPerSec.toString(),
+                    "actual_backend" to resilientBackend.runtimeStatus.value.activeBackend.name
+                )
             )
             _snapshot.update {
                 it.copy(
@@ -1046,6 +1672,14 @@ class RuntimeOrchestrator(
             }
             result
         } catch (e: CancellationException) {
+            diagCtrl?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+                eventType = "benchmark_cancelled",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.INFO,
+                result = com.quantchat.diagnostics.DiagnosticResult.RECOVERED,
+                errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.OPERATION_CANCELLED,
+                operationContext = opCtx
+            )
             _snapshot.update {
                 it.copy(
                     lifecycleState = resilientBackend.lifecycleState.value,
@@ -1056,6 +1690,27 @@ class RuntimeOrchestrator(
             }
             throw e
         } catch (e: EngineError) {
+            diagCtrl?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+                eventType = if (e is EngineError.Cancelled) "benchmark_cancelled" else "benchmark_failed",
+                severity = if (e is EngineError.Cancelled) {
+                    com.quantchat.diagnostics.DiagnosticSeverity.INFO
+                } else {
+                    com.quantchat.diagnostics.DiagnosticSeverity.ERROR
+                },
+                result = if (e is EngineError.Cancelled) {
+                    com.quantchat.diagnostics.DiagnosticResult.RECOVERED
+                } else {
+                    com.quantchat.diagnostics.DiagnosticResult.FAIL
+                },
+                errorCode = if (e is EngineError.Cancelled) {
+                    com.quantchat.diagnostics.DiagnosticErrorCode.OPERATION_CANCELLED
+                } else {
+                    com.quantchat.diagnostics.DiagnosticErrorCode.GENERATION_FAILED
+                },
+                operationContext = opCtx,
+                diagnosticDetails = mapOf("error" to e.message)
+            )
             _snapshot.update {
                 it.copy(
                     lifecycleState = resilientBackend.lifecycleState.value,
@@ -1066,8 +1721,19 @@ class RuntimeOrchestrator(
             }
             throw e
         } catch (e: Exception) {
+            diagCtrl?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+                eventType = "benchmark_failed",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.ERROR,
+                result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.GENERATION_FAILED,
+                operationContext = opCtx,
+                diagnosticDetails = mapOf("error" to (e.message ?: e::class.simpleName.orEmpty()))
+            )
             _snapshot.update { it.copy(isBenchmarking = false) }
             throw e
+        } finally {
+            bindOperationContext(null)
         }
     }
 
@@ -1093,10 +1759,22 @@ class RuntimeOrchestrator(
                 "Calibration paused by Thermal Guard (${preMetrics.thermalSeverity.label}). Non-essential sweeps suspended."
             )
         }
+        val diagCtrl = diagnosticController
+        val opCtx = diagCtrl?.beginOperation(com.quantchat.diagnostics.DiagnosticSubsystem.CPU_MANAGER, "thread_calibration")
+        bindOperationContext(opCtx)
         calibrationCancelRequested = false
         val profile = _snapshot.value.hardwareProfile ?: hardwareManager.probeHardware(resilientBackend.capabilities)
         val candidates = resourceManager.buildCalibrationCandidates(profile)
         val collected = mutableListOf<ThreadCalibrationEntry>()
+
+        diagCtrl?.record(
+            module = com.quantchat.diagnostics.DiagnosticSubsystem.CPU_MANAGER,
+            eventType = "calibration_started",
+            severity = com.quantchat.diagnostics.DiagnosticSeverity.INFO,
+            result = com.quantchat.diagnostics.DiagnosticResult.NOT_TESTED,
+            operationContext = opCtx,
+            diagnosticDetails = mapOf("candidates" to candidates.joinToString(","))
+        )
 
         _snapshot.update {
             it.copy(
@@ -1176,6 +1854,18 @@ class RuntimeOrchestrator(
                 calibratedDeviceSignature = profile.deviceTopologySignature
             }
 
+            diagCtrl?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.CPU_MANAGER,
+                eventType = "calibration_completed",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.INFO,
+                result = com.quantchat.diagnostics.DiagnosticResult.PASS,
+                operationContext = opCtx,
+                diagnosticDetails = mapOf(
+                    "optimal_threads" to best.threads.toString(),
+                    "composite_score" to best.compositeScore.toString()
+                )
+            )
+
             val updatedDecision = computeDecisionLocked(
                 profile = profile,
                 thermal = resourceManager.liveMetrics().thermalSeverity,
@@ -1200,6 +1890,14 @@ class RuntimeOrchestrator(
             }
             calibrationResult
         } catch (e: CancellationException) {
+            diagCtrl?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.CPU_MANAGER,
+                eventType = "calibration_cancelled",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.WARNING,
+                result = com.quantchat.diagnostics.DiagnosticResult.RECOVERED,
+                errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.OPERATION_CANCELLED,
+                operationContext = opCtx
+            )
             _snapshot.update {
                 it.copy(
                     lifecycleState = resilientBackend.lifecycleState.value,
@@ -1212,6 +1910,15 @@ class RuntimeOrchestrator(
             }
             throw e
         } catch (e: EngineError) {
+            diagCtrl?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.CPU_MANAGER,
+                eventType = "calibration_failed",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.ERROR,
+                result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.GENERATION_FAILED,
+                operationContext = opCtx,
+                diagnosticDetails = mapOf("error" to e.message)
+            )
             _snapshot.update {
                 it.copy(
                     lifecycleState = resilientBackend.lifecycleState.value,
@@ -1221,6 +1928,15 @@ class RuntimeOrchestrator(
             }
             throw e
         } catch (e: Exception) {
+            diagCtrl?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.CPU_MANAGER,
+                eventType = "calibration_failed",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.ERROR,
+                result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.GENERATION_FAILED,
+                operationContext = opCtx,
+                diagnosticDetails = mapOf("error" to (e.message ?: e::class.simpleName.orEmpty()))
+            )
             _snapshot.update {
                 it.copy(
                     lifecycleState = resilientBackend.lifecycleState.value,
@@ -1231,6 +1947,7 @@ class RuntimeOrchestrator(
             throw e
         } finally {
             calibrationCancelRequested = false
+            bindOperationContext(null)
         }
     }
 
@@ -1303,6 +2020,7 @@ class RuntimeOrchestrator(
             calibrationCancelRequested = true
         }
         val caps = hardwareManager.getDeviceCapabilities()
+        var effectiveThreadsAfterThermal: Int? = null
         _snapshot.update { current ->
             val currentMetrics = current.liveMetrics ?: resourceManager.liveMetrics()
             val updatedMetrics = currentMetrics.copy(thermalSeverity = severity)
@@ -1311,6 +2029,7 @@ class RuntimeOrchestrator(
             val offloadPlan = computeOffloadPlanLocked(updatedMetrics, probe)
             if (profile == null) {
                 val thermalState = buildThermalStateLocked(severity, caps, updatedMetrics, current.recommendedThreads)
+                effectiveThreadsAfterThermal = current.recommendedThreads.coerceAtMost(thermalState.threadCap)
                 current.copy(
                     liveMetrics = updatedMetrics,
                     requestedScheduleMode = requestedMode,
@@ -1321,6 +2040,7 @@ class RuntimeOrchestrator(
                 )
             } else {
                 val decision = computeDecisionLocked(profile, severity, lastWorkload)
+                effectiveThreadsAfterThermal = decision.effectiveThreads
                 val thermalState = buildThermalStateLocked(severity, caps, updatedMetrics, decision.effectiveThreads)
                 current.copy(
                     liveMetrics = updatedMetrics,
@@ -1334,6 +2054,28 @@ class RuntimeOrchestrator(
                     thermalState = thermalState
                 )
             }
+        }
+        if (thermalAuto && severity.statusCode >= ThermalSeverity.MODERATE.statusCode) {
+            diagnosticController?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.THERMAL_MANAGER,
+                eventType = "thermal_thread_downshift",
+                severity = if (severity == ThermalSeverity.CRITICAL) {
+                    com.quantchat.diagnostics.DiagnosticSeverity.CRITICAL
+                } else {
+                    com.quantchat.diagnostics.DiagnosticSeverity.WARNING
+                },
+                result = com.quantchat.diagnostics.DiagnosticResult.WARNING,
+                errorCode = if (severity == ThermalSeverity.CRITICAL) {
+                    com.quantchat.diagnostics.DiagnosticErrorCode.THERMAL_SHUTDOWN
+                } else {
+                    com.quantchat.diagnostics.DiagnosticErrorCode.THERMAL_THROTTLED
+                },
+                diagnosticDetails = mapOf(
+                    "severity" to severity.name,
+                    "effective_threads" to (effectiveThreadsAfterThermal?.toString() ?: "unchanged"),
+                    "non_essential_paused" to (severity.statusCode >= ThermalSeverity.SEVERE.statusCode).toString()
+                )
+            )
         }
         if (thermalAuto && severity == ThermalSeverity.CRITICAL) {
             triggerCriticalThermalRelease()
@@ -1353,6 +2095,17 @@ class RuntimeOrchestrator(
             }
             emergencyReleaseCount++
             lastThermalEventNote = "CRITICAL thermal status: stopped active inference and released model memory."
+            diagnosticController?.recordImmediate(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.THERMAL_MANAGER,
+                eventType = "thermal_protection_action",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.CRITICAL,
+                result = com.quantchat.diagnostics.DiagnosticResult.RECOVERED,
+                errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.THERMAL_SHUTDOWN,
+                diagnosticDetails = mapOf(
+                    "action" to if (hasLoadedResources) "cancel_and_unload_model" else "cancel_active_tasks",
+                    "release_count" to emergencyReleaseCount.toString()
+                )
+            )
             val metrics = resourceManager.liveMetrics()
             val caps = hardwareManager.getDeviceCapabilities()
             val (role, reason) = currentActiveRoleInfo()

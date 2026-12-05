@@ -6,6 +6,8 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.ServiceCompat
+import com.quantchat.diagnostics.DiagnosticResult
+import com.quantchat.diagnostics.DiagnosticSeverity
 
 class InferenceForegroundService : Service() {
 
@@ -19,12 +21,20 @@ class InferenceForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                LifecycleDiagnosticBridge.record(
+                    eventType = "fgs_inference_action",
+                    details = mapOf("action" to "stop", "start_id" to startId.toString())
+                )
                 BackgroundTaskRegistry.host?.onStopInferenceFromNotification()
                 stopSelfAndClearForeground("Stopped by user")
                 return START_NOT_STICKY
             }
 
             ACTION_COMPLETE -> {
+                LifecycleDiagnosticBridge.record(
+                    eventType = "fgs_inference_action",
+                    details = mapOf("action" to "complete", "start_id" to startId.toString())
+                )
                 stopSelfAndClearForeground("Idle")
                 return START_NOT_STICKY
             }
@@ -39,7 +49,15 @@ class InferenceForegroundService : Service() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         // Long-running local inference stays alive when Activity task is backgrounded/swiped
         // unless inference is already idle.
-        if (!BackgroundTaskRegistry.status.value.inferenceService.isRunning) {
+        val active = BackgroundTaskRegistry.status.value.inferenceService.isRunning
+        LifecycleDiagnosticBridge.record(
+            eventType = "fgs_inference_task_removed",
+            severity = if (active) DiagnosticSeverity.WARNING else DiagnosticSeverity.INFO,
+            result = if (active) DiagnosticResult.RECOVERED else DiagnosticResult.PASS,
+            immediate = true,
+            details = mapOf("inference_active" to active.toString())
+        )
+        if (!active) {
             stopSelfAndClearForeground("Idle")
         }
         super.onTaskRemoved(rootIntent)
@@ -52,6 +70,10 @@ class InferenceForegroundService : Service() {
                 current.copy(foregroundActive = false)
             )
         }
+        LifecycleDiagnosticBridge.record(
+            eventType = "fgs_inference_destroyed",
+            details = mapOf("was_running" to current.isRunning.toString())
+        )
         super.onDestroy()
     }
 
@@ -61,6 +83,13 @@ class InferenceForegroundService : Service() {
             lastLaunchOutcome = ForegroundLaunchOutcome.STARTED
         )
         BackgroundTaskRegistry.updateInferenceService(current)
+        LifecycleDiagnosticBridge.record(
+            eventType = "fgs_inference_started",
+            details = mapOf(
+                "model" to current.modelName,
+                "backend" to current.backendLabel
+            )
+        )
 
         val notification = QuantNotificationChannels.buildInferenceNotification(this, current)
         val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {

@@ -39,6 +39,40 @@ class ResilientFailoverBackend(
     @Volatile
     private var lastLoadedModel: ModelConfig? = null
 
+    @Volatile
+    private var gpuInitFailureReason: String? = null
+
+    @Volatile
+    var diagnosticController: com.quantchat.diagnostics.DiagnosticController? = null
+        set(value) {
+            field = value
+            propagateDiagnosticsToChildren()
+        }
+
+    @Volatile
+    var activeOperationContext: com.quantchat.diagnostics.DiagnosticOperationContext? = null
+        set(value) {
+            field = value
+            propagateDiagnosticsToChildren()
+        }
+
+    private fun propagateDiagnosticsToChildren() {
+        runCatching {
+            fallbackCpuBackend.javaClass.getMethod("setDiagnosticController", com.quantchat.diagnostics.DiagnosticController::class.java)
+                .invoke(fallbackCpuBackend, diagnosticController)
+            fallbackCpuBackend.javaClass.getMethod("setActiveOperationContext", com.quantchat.diagnostics.DiagnosticOperationContext::class.java)
+                .invoke(fallbackCpuBackend, activeOperationContext)
+        }
+        primaryGpuBackend?.let { gpu ->
+            runCatching {
+                gpu.javaClass.getMethod("setDiagnosticController", com.quantchat.diagnostics.DiagnosticController::class.java)
+                    .invoke(gpu, diagnosticController)
+                gpu.javaClass.getMethod("setActiveOperationContext", com.quantchat.diagnostics.DiagnosticOperationContext::class.java)
+                    .invoke(gpu, activeOperationContext)
+            }
+        }
+    }
+
     private val _lifecycleState = MutableStateFlow(fallbackCpuBackend.lifecycleState.value)
     override val lifecycleState: StateFlow<EngineLifecycleState> = _lifecycleState.asStateFlow()
 
@@ -113,6 +147,7 @@ class ResilientFailoverBackend(
         }
 
     suspend fun probeVulkan(): VulkanProbeResult {
+        val startMs = System.currentTimeMillis()
         val result = runCatching { probeProvider() }.getOrElse { err ->
             VulkanProbeResult(
                 status = VulkanProbeStatus.PROBE_FAILED,
@@ -122,14 +157,98 @@ class ResilientFailoverBackend(
             )
         }
         _lastProbeResult.value = result
+        val elapsedMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+        val ctrl = diagnosticController
+        if (ctrl != null) {
+            val opCtx = activeOperationContext
+            ctrl.drainNativeAdapters(opCtx)
+            ctrl.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.GPU_VULKAN_BACKEND,
+                eventType = "vulkan_probe_completed",
+                severity = if (result.isUsableForInference) {
+                    com.quantchat.diagnostics.DiagnosticSeverity.INFO
+                } else {
+                    com.quantchat.diagnostics.DiagnosticSeverity.WARNING
+                },
+                result = if (result.isUsableForInference) {
+                    com.quantchat.diagnostics.DiagnosticResult.PASS
+                } else {
+                    com.quantchat.diagnostics.DiagnosticResult.NOT_AVAILABLE
+                },
+                errorCode = if (result.isUsableForInference) {
+                    com.quantchat.diagnostics.DiagnosticErrorCode.NONE
+                } else {
+                    com.quantchat.diagnostics.DiagnosticErrorCode.GPU_BACKEND_FAILED
+                },
+                operationContext = opCtx,
+                durationMs = elapsedMs,
+                diagnosticDetails = mapOf(
+                    "status" to result.status.name,
+                    "device" to (result.deviceName ?: "none"),
+                    "vendor" to (result.vendorLabel ?: "unknown"),
+                    "driver_version" to (result.driverVersionLabel ?: "unknown"),
+                    "vulkan_api" to (result.vulkanApiVersionLabel ?: result.systemVulkanVersion),
+                    "buffer_self_test" to result.bufferTransferSelfTestPassed.toString(),
+                    "operator_self_test" to result.operatorSelfTestPassed.toString(),
+                    "device_local_mb" to result.deviceLocalHeapMb.toString(),
+                    "recommended_offload_mb" to result.recommendedMaxOffloadMb.toString()
+                )
+            )
+            ctrl.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.GPU_VULKAN_BACKEND,
+                eventType = "gpu_buffer_allocation_test",
+                severity = if (result.bufferTransferSelfTestPassed) {
+                    com.quantchat.diagnostics.DiagnosticSeverity.INFO
+                } else {
+                    com.quantchat.diagnostics.DiagnosticSeverity.WARNING
+                },
+                result = when {
+                    !result.nativeLibraryLoaded -> com.quantchat.diagnostics.DiagnosticResult.NOT_AVAILABLE
+                    result.bufferTransferSelfTestPassed -> com.quantchat.diagnostics.DiagnosticResult.PASS
+                    else -> com.quantchat.diagnostics.DiagnosticResult.FAIL
+                },
+                errorCode = if (result.bufferTransferSelfTestPassed || !result.nativeLibraryLoaded) {
+                    com.quantchat.diagnostics.DiagnosticErrorCode.NONE
+                } else {
+                    com.quantchat.diagnostics.DiagnosticErrorCode.GPU_BACKEND_FAILED
+                },
+                operationContext = opCtx,
+                diagnosticDetails = mapOf(
+                    "buffer_transfer_passed" to result.bufferTransferSelfTestPassed.toString(),
+                    "host_visible_mb" to result.hostVisibleHeapMb.toString(),
+                    "device_local_mb" to result.deviceLocalHeapMb.toString()
+                )
+            )
+            ctrl.metrics?.recordGauge(
+                metricId = com.quantchat.diagnostics.DiagnosticMetricId.GPU_BACKEND_STATUS,
+                value = if (result.isUsableForInference) 1.0 else -1.0,
+                operationId = opCtx?.operationId
+            )
+        }
         return result
     }
 
     override suspend fun initialize(config: EngineConfig) {
         routeMutex.withLock {
+            val initStart = System.currentTimeMillis()
+            propagateDiagnosticsToChildren()
             fallbackCpuBackend.initialize(config.copy(preferredBackend = AcceleratorBackendType.CPU))
+            gpuInitFailureReason = null
             primaryGpuBackend?.let { gpu ->
                 runCatching { gpu.initialize(config) }
+                    .onFailure { err ->
+                        val reason = "Vulkan backend initialization failed (${err.message ?: err::class.simpleName})."
+                        gpuInitFailureReason = reason
+                        diagnosticController?.record(
+                            module = com.quantchat.diagnostics.DiagnosticSubsystem.GPU_VULKAN_BACKEND,
+                            eventType = "gpu_backend_init_failed",
+                            severity = com.quantchat.diagnostics.DiagnosticSeverity.WARNING,
+                            result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                            errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.GPU_BACKEND_FAILED,
+                            operationContext = activeOperationContext,
+                            diagnosticDetails = mapOf("reason" to reason)
+                        )
+                    }
             }
             val probe = probeVulkan()
             activeBackend = fallbackCpuBackend
@@ -137,14 +256,27 @@ class ResilientFailoverBackend(
             _runtimeStatus.value = BackendRuntimeStatus(
                 activeBackend = AcceleratorBackendType.CPU,
                 requestedPreference = preference,
-                statusSummary = if (probe.isUsableForInference) {
+                statusSummary = if (gpuInitFailureReason == null && probe.isUsableForInference) {
                     "Vulkan Probe Ready (${probe.deviceName ?: "GPU"})"
                 } else {
-                    "CPU Ready · ${probe.status.label}"
+                    "CPU Ready · ${gpuInitFailureReason ?: probe.status.label}"
                 },
-                fallbackOccurred = false,
-                fallbackReason = if (probe.isUsableForInference) null else probe.reason,
+                fallbackOccurred = gpuInitFailureReason != null,
+                fallbackReason = gpuInitFailureReason ?: if (probe.isUsableForInference) null else probe.reason,
                 activeDeviceLabel = "CPU"
+            )
+            diagnosticController?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+                eventType = "engine_initialized",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.INFO,
+                result = com.quantchat.diagnostics.DiagnosticResult.PASS,
+                operationContext = activeOperationContext,
+                durationMs = (System.currentTimeMillis() - initStart).coerceAtLeast(0L),
+                diagnosticDetails = mapOf(
+                    "cpu_backend" to fallbackCpuBackend.versionInfo.backendId,
+                    "gpu_attached" to (primaryGpuBackend != null).toString(),
+                    "vulkan_usable" to (gpuInitFailureReason == null && probe.isUsableForInference).toString()
+                )
             )
         }
     }
@@ -213,6 +345,20 @@ class ResilientFailoverBackend(
                 )
             }
 
+            val initFailReason = gpuInitFailureReason
+            if (initFailReason != null) {
+                runCatching { gpuBackend.unload() }
+                return@withLock loadCpuOnlyLocked(
+                    model = model.copy(gpuLayers = 0),
+                    requestedPreference = pref,
+                    requestedGpuLayers = model.gpuLayers,
+                    totalLayers = totalLayers,
+                    fallbackOccurred = true,
+                    fallbackReason = initFailReason,
+                    statusSummary = "CPU Fallback (GPU Init Failed)"
+                )
+            }
+
             val probe = probeVulkan()
             if (!probe.isUsableForInference) {
                 runCatching { gpuBackend.unload() }
@@ -266,6 +412,26 @@ class ResilientFailoverBackend(
                     fallbackReason = null,
                     activeDeviceLabel = gpuLabel
                 )
+                diagnosticController?.let { ctrl ->
+                    ctrl.record(
+                        module = com.quantchat.diagnostics.DiagnosticSubsystem.GPU_VULKAN_BACKEND,
+                        eventType = "gpu_offload_configured",
+                        severity = com.quantchat.diagnostics.DiagnosticSeverity.INFO,
+                        result = com.quantchat.diagnostics.DiagnosticResult.PASS,
+                        operationContext = activeOperationContext,
+                        diagnosticDetails = mapOf(
+                            "applied_gpu_layers" to model.gpuLayers.toString(),
+                            "total_layers" to denom.toString(),
+                            "device" to gpuLabel
+                        )
+                    )
+                    ctrl.metrics?.recordGauge(
+                        metricId = com.quantchat.diagnostics.DiagnosticMetricId.GPU_BACKEND_STATUS,
+                        value = 1.0,
+                        operationId = activeOperationContext?.operationId,
+                        tags = mapOf("gpu_layers" to model.gpuLayers.toString())
+                    )
+                }
                 ready
             } catch (e: CancellationException) {
                 _lifecycleState.value = activeBackend.lifecycleState.value
@@ -315,6 +481,30 @@ class ResilientFailoverBackend(
             fallbackReason = fallbackReason,
             activeDeviceLabel = "CPU"
         )
+        val ctrl = diagnosticController
+        if (ctrl != null) {
+            val opCtx = activeOperationContext
+            if (fallbackOccurred) {
+                ctrl.record(
+                    module = com.quantchat.diagnostics.DiagnosticSubsystem.GPU_VULKAN_BACKEND,
+                    eventType = "cpu_fallback_triggered",
+                    severity = com.quantchat.diagnostics.DiagnosticSeverity.WARNING,
+                    result = com.quantchat.diagnostics.DiagnosticResult.RECOVERED,
+                    errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.GPU_BACKEND_FAILED,
+                    operationContext = opCtx,
+                    diagnosticDetails = mapOf(
+                        "requested_gpu_layers" to requestedGpuLayers.toString(),
+                        "reason" to (fallbackReason ?: statusSummary)
+                    )
+                )
+            }
+            ctrl.metrics?.recordGauge(
+                metricId = com.quantchat.diagnostics.DiagnosticMetricId.GPU_BACKEND_STATUS,
+                value = if (fallbackOccurred) 0.0 else if (requestedPreference == AcceleratorPreference.CPU_ONLY) 0.0 else -1.0,
+                operationId = opCtx?.operationId,
+                tags = mapOf("mode" to statusSummary)
+            )
+        }
         return ready
     }
 
@@ -435,6 +625,23 @@ class ResilientFailoverBackend(
                         statusSummary = "CPU Auto-Fallback",
                         fallbackReason = "Vulkan interrupted mid-stream ($failMsg); switched to CPU for next turns.",
                         activeDeviceLabel = "CPU"
+                    )
+                }
+                diagnosticController?.let { ctrl ->
+                    ctrl.record(
+                        module = com.quantchat.diagnostics.DiagnosticSubsystem.GPU_VULKAN_BACKEND,
+                        eventType = "cpu_fallback_triggered",
+                        severity = com.quantchat.diagnostics.DiagnosticSeverity.ERROR,
+                        result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                        errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.GPU_BACKEND_FAILED,
+                        operationContext = activeOperationContext,
+                        diagnosticDetails = mapOf("stage" to "mid_stream", "reason" to failMsg)
+                    )
+                    ctrl.metrics?.recordGauge(
+                        metricId = com.quantchat.diagnostics.DiagnosticMetricId.GPU_BACKEND_STATUS,
+                        value = 0.0,
+                        operationId = activeOperationContext?.operationId,
+                        tags = mapOf("stage" to "mid_stream")
                     )
                 }
                 throw EngineError.GpuBackendError(

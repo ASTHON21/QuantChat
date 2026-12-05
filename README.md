@@ -2,6 +2,11 @@
 
 A 100% offline Android GGUF local AI chat application built with Kotlin, Jetpack Compose, Material 3, Room, and modular native `llama.cpp` (CPU + Vulkan GPU) runtime orchestration.
 
+> **Engineering & Iteration Principles ([`PROJECT_PRINCIPLES.md`](PROJECT_PRINCIPLES.md))**
+> 1. **4-Segment Versioning (`v<UI>.<Core>.<Diagnostics>.<Security>`)** — Currently **`v2.15.3.1` (`Build 20`)**: `UI` = interface/UX iterations, `Core` = runtime/engine/feature iterations, `Diagnostics` = app-wide fault detection & logging iterations (`P8-A/B/C` Kotlin subsystems & Robolectric JVM tests passing; P8-D UI pending; C++ NDK/physical hardware unverified in container), `Security` = app-wide security & hardening iterations.
+> 2. **GitHub Push Hygiene** — Sync `version.properties`, `CHANGELOG.md`, and `AppReleaseInfo.kt`, keep secrets/keystores ignored, and pass `:app:testDebugUnitTest` + APK build before pushing.
+> 3. **Radical Honesty** — Explicitly separate build-only compilation, JVM/Robolectric tests, incomplete requirement chains, and unverified real-device hardware paths in every report.
+
 - **Zero Cloud / Zero Firebase Backend**: All conversations, downloaded weights, KV-cache snapshots, and inference run locally on-device.
 - **Modular Multi-Engine Runtime**:
   - `engine-core`: Unified `InferenceBackend`, `RuntimeCapabilities` & `ModelCapabilityRole` contracts, `ResilientFailoverBackend` (GPU → CPU failover + thermal pacing), `NpuInferenceBackend` abstraction, `DeviceCapabilities` & `DeviceCapabilitiesPolicy`, and `MmapLifecycleRegistry` (`FileChannel` `FileLock` + PFD/`mmap` lease tracking).
@@ -16,11 +21,12 @@ A 100% offline Android GGUF local AI chat application built with Kotlin, Jetpack
 
 ## Automated APK Builds & Releases (GitHub Actions)
 
-App versioning is managed centrally in `version.properties` (`VERSION_NAME`, `VERSION_CODE`) and `CHANGELOG.md`. Every push to `main`/`master` or `v*` tag runs `.github/workflows/build-apk.yml`:
+App versioning follows the 4-axis standard in [`version.properties`](version.properties) (`VERSION_NAME`, `VERSION_CODE`), [`PROJECT_PRINCIPLES.md`](PROJECT_PRINCIPLES.md), and [`CHANGELOG.md`](CHANGELOG.md). Every push to `main`/`master` or `v*` tag runs `.github/workflows/build-apk.yml`:
 
-1. Runs JVM/Robolectric unit tests (`gradle :app:testDebugUnitTest`).
-2. Builds `QuantChat-v<VERSION_NAME>-debug.apk` (and `QuantChat-v<VERSION_NAME>-release.apk` if signing secrets exist) with `SHA256SUMS.txt`.
-3. Publishes a formal versioned **GitHub Release** (`v<VERSION_NAME>`, `prerelease: false`, marked as Latest).
+1. Validates the 4-segment `UI.Core.Diagnostics.Security` version format and checks `CHANGELOG.md` alignment.
+2. Runs JVM/Robolectric unit tests (`gradle :app:testDebugUnitTest`).
+3. Builds `QuantChat-v<VERSION_NAME>-debug.apk` (and `QuantChat-v<VERSION_NAME>-release.apk` if signing secrets exist) with `SHA256SUMS.txt`.
+4. Publishes a formal versioned **GitHub Release** (`v<VERSION_NAME>`, `prerelease: false`, marked as Latest).
 
 ## Local Development
 

@@ -6,6 +6,9 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import androidx.core.content.ContextCompat
+import com.quantchat.diagnostics.DiagnosticErrorCode
+import com.quantchat.diagnostics.DiagnosticResult
+import com.quantchat.diagnostics.DiagnosticSeverity
 
 object ForegroundServiceLauncher {
 
@@ -43,6 +46,14 @@ object ForegroundServiceLauncher {
         }
 
         if (!isAppForegroundEligible(context)) {
+            LifecycleDiagnosticBridge.record(
+                eventType = "fgs_launch_blocked_background",
+                severity = DiagnosticSeverity.WARNING,
+                result = DiagnosticResult.FAIL,
+                errorCode = DiagnosticErrorCode.LIFECYCLE_BACKGROUND_RESTRICTED,
+                immediate = true,
+                details = mapOf("service" to "download", "stage" to "preflight")
+            )
             val blocked = snapshot.copy(
                 foregroundActive = false,
                 statusText = "Running without FGS (Android background FGS launch restriction)",
@@ -62,6 +73,14 @@ object ForegroundServiceLauncher {
             context = context,
             intent = intent,
             onBlocked = {
+                LifecycleDiagnosticBridge.record(
+                    eventType = "fgs_launch_blocked_background",
+                    severity = DiagnosticSeverity.WARNING,
+                    result = DiagnosticResult.FAIL,
+                    errorCode = DiagnosticErrorCode.LIFECYCLE_BACKGROUND_RESTRICTED,
+                    immediate = true,
+                    details = mapOf("service" to "download", "stage" to "os_exception")
+                )
                 BackgroundTaskRegistry.updateDownloadService(
                     snapshot.copy(
                         foregroundActive = false,
@@ -71,6 +90,14 @@ object ForegroundServiceLauncher {
                 )
             },
             onFailed = {
+                LifecycleDiagnosticBridge.record(
+                    eventType = "fgs_launch_failed",
+                    severity = DiagnosticSeverity.ERROR,
+                    result = DiagnosticResult.FAIL,
+                    errorCode = DiagnosticErrorCode.INTERNAL_EXCEPTION,
+                    immediate = true,
+                    details = mapOf("service" to "download")
+                )
                 BackgroundTaskRegistry.updateDownloadService(
                     snapshot.copy(
                         foregroundActive = false,
@@ -125,6 +152,14 @@ object ForegroundServiceLauncher {
         }
 
         if (!isAppForegroundEligible(context)) {
+            LifecycleDiagnosticBridge.record(
+                eventType = "fgs_launch_blocked_background",
+                severity = DiagnosticSeverity.WARNING,
+                result = DiagnosticResult.FAIL,
+                errorCode = DiagnosticErrorCode.LIFECYCLE_BACKGROUND_RESTRICTED,
+                immediate = true,
+                details = mapOf("service" to "inference", "stage" to "preflight")
+            )
             val blocked = snapshot.copy(
                 foregroundActive = false,
                 phaseLabel = "Foreground blocked (background restriction)",
@@ -144,6 +179,14 @@ object ForegroundServiceLauncher {
             context = context,
             intent = intent,
             onBlocked = {
+                LifecycleDiagnosticBridge.record(
+                    eventType = "fgs_launch_blocked_background",
+                    severity = DiagnosticSeverity.WARNING,
+                    result = DiagnosticResult.FAIL,
+                    errorCode = DiagnosticErrorCode.LIFECYCLE_BACKGROUND_RESTRICTED,
+                    immediate = true,
+                    details = mapOf("service" to "inference", "stage" to "os_exception")
+                )
                 BackgroundTaskRegistry.updateInferenceService(
                     snapshot.copy(
                         foregroundActive = false,
@@ -153,6 +196,14 @@ object ForegroundServiceLauncher {
                 )
             },
             onFailed = {
+                LifecycleDiagnosticBridge.record(
+                    eventType = "fgs_launch_failed",
+                    severity = DiagnosticSeverity.ERROR,
+                    result = DiagnosticResult.FAIL,
+                    errorCode = DiagnosticErrorCode.INTERNAL_EXCEPTION,
+                    immediate = true,
+                    details = mapOf("service" to "inference")
+                )
                 BackgroundTaskRegistry.updateInferenceService(
                     snapshot.copy(
                         foregroundActive = false,
@@ -204,6 +255,14 @@ object ForegroundServiceLauncher {
         }
 
         if (!isAppForegroundEligible(context)) {
+            LifecycleDiagnosticBridge.record(
+                eventType = "fgs_launch_blocked_background",
+                severity = DiagnosticSeverity.WARNING,
+                result = DiagnosticResult.FAIL,
+                errorCode = DiagnosticErrorCode.LIFECYCLE_BACKGROUND_RESTRICTED,
+                immediate = true,
+                details = mapOf("service" to "local_api", "stage" to "preflight")
+            )
             val blocked = snapshot.copy(
                 foregroundActive = false,
                 phaseLabel = "Active without FGS (background start policy)",
@@ -223,6 +282,14 @@ object ForegroundServiceLauncher {
             context = context,
             intent = intent,
             onBlocked = {
+                LifecycleDiagnosticBridge.record(
+                    eventType = "fgs_launch_blocked_background",
+                    severity = DiagnosticSeverity.WARNING,
+                    result = DiagnosticResult.FAIL,
+                    errorCode = DiagnosticErrorCode.LIFECYCLE_BACKGROUND_RESTRICTED,
+                    immediate = true,
+                    details = mapOf("service" to "local_api", "stage" to "os_exception")
+                )
                 BackgroundTaskRegistry.updateLocalApiService(
                     snapshot.copy(
                         foregroundActive = false,
@@ -232,6 +299,14 @@ object ForegroundServiceLauncher {
                 )
             },
             onFailed = {
+                LifecycleDiagnosticBridge.record(
+                    eventType = "fgs_launch_failed",
+                    severity = DiagnosticSeverity.ERROR,
+                    result = DiagnosticResult.FAIL,
+                    errorCode = DiagnosticErrorCode.INTERNAL_EXCEPTION,
+                    immediate = true,
+                    details = mapOf("service" to "local_api")
+                )
                 BackgroundTaskRegistry.updateLocalApiService(
                     snapshot.copy(
                         foregroundActive = false,

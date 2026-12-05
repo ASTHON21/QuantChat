@@ -27,6 +27,7 @@ add_subdirectory("${LLAMA_CPP_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/llama_cpp_build
 
 add_library(quantchat_vulkan SHARED
     quantchat_vulkan_jni.cpp
+    quantchat_native_diagnostics.h
 )
 
 target_include_directories(quantchat_vulkan PRIVATE

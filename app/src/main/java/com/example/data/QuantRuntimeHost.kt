@@ -6,6 +6,12 @@ import android.util.Log
 import com.example.MainActivity
 import com.example.data.local.AppChatDatabase
 import com.example.data.local.ChatRepository
+import com.quantchat.diagnostics.DiagnosticErrorCode
+import com.quantchat.diagnostics.DiagnosticMetricId
+import com.quantchat.diagnostics.DiagnosticOperationContext
+import com.quantchat.diagnostics.DiagnosticResult
+import com.quantchat.diagnostics.DiagnosticSeverity
+import com.quantchat.diagnostics.DiagnosticSubsystem
 import com.quantchat.engine.core.AcceleratorBackendType
 import com.quantchat.engine.core.AcceleratorPreference
 import com.quantchat.engine.core.ChatTurn
@@ -32,7 +38,9 @@ import com.quantchat.integration.BackgroundTaskRegistry
 import com.quantchat.integration.DownloadServiceSnapshot
 import com.quantchat.integration.ForegroundServiceLauncher
 import com.quantchat.integration.InferenceServiceSnapshot
+import com.quantchat.integration.LifecycleDiagnosticBridge
 import com.quantchat.integration.LocalApiServiceSnapshot
+import com.quantchat.diagnostics.DiagnosticController
 import com.quantchat.integration.MaintenanceReport
 import com.quantchat.integration.ModelMaintenanceWorker
 import com.quantchat.integration.SystemIntegrationBridge
@@ -94,7 +102,8 @@ internal object StorageMaintenanceRunner {
         activeDownloadPartFileName: String? = null,
         hfToken: String? = null,
         checkUpdatesOnline: Boolean = true,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        diagnosticController: DiagnosticController? = null
     ): MaintenanceReport = withContext(Dispatchers.IO) {
         val stalePartsRemoved = ModelFileLifecycleManager.pruneExpiredPartFilesSafely(
             modelsDir = hfRepository.modelsDirectory,
@@ -140,6 +149,21 @@ internal object StorageMaintenanceRunner {
                 "Up to date"
             }
         }
+
+        diagnosticController?.record(
+            module = DiagnosticSubsystem.MODEL_MANAGER,
+            eventType = "model_update_check_completed",
+            severity = if (corruptGguf > 0) DiagnosticSeverity.WARNING else DiagnosticSeverity.INFO,
+            result = if (corruptGguf > 0) DiagnosticResult.WARNING else DiagnosticResult.PASS,
+            errorCode = if (corruptGguf > 0) DiagnosticErrorCode.VERIFICATION_FAILED else DiagnosticErrorCode.NONE,
+            diagnosticDetails = mapOf(
+                "verified_gguf" to verifiedGguf.toString(),
+                "corrupt_gguf" to corruptGguf.toString(),
+                "stale_parts_removed" to stalePartsRemoved.toString(),
+                "pruned_sessions" to prunedSessions.toString(),
+                "update_note" to updateNote
+            )
+        )
 
         val summary = buildString {
             append("$verifiedGguf GGUF verified")
@@ -270,6 +294,22 @@ class QuantRuntimeHost internal constructor(
     private val _pendingDeleteConfirmation = MutableStateFlow<LocalWeightFile?>(null)
     val pendingDeleteConfirmation: StateFlow<LocalWeightFile?> = _pendingDeleteConfirmation.asStateFlow()
 
+    val diagnosticCoordinator = QuantDiagnosticCoordinator(
+        orchestratorSnapshotProvider = { orchestratorSnapshot.value },
+        runtimeStateProvider = { _runtimeState.value },
+        localWeightsProvider = { _localWeightFiles.value },
+        storageSnapshotProvider = { _storageSnapshot.value },
+        activeDownloadProvider = { _activeDownload.value },
+        localServerStateProvider = { localServerState.value },
+        backgroundStatusProvider = { backgroundServicesStatus.value },
+        context = appContext
+    )
+    val diagnosticController = diagnosticCoordinator.controller
+
+    @Volatile
+    private var activeDownloadOpCtx: DiagnosticOperationContext? = null
+    private var lastDownloadMetricAtMs: Long = 0L
+
     @Volatile
     var downloadJob: Job? = null
         private set
@@ -298,6 +338,22 @@ class QuantRuntimeHost internal constructor(
     init {
         BackgroundTaskRegistry.registerHost(this)
         BackgroundTaskRegistry.refreshNotificationPermission(appContext)
+        orchestrator.attachDiagnosticController(diagnosticController)
+        (cpuBackend as? LlamaCppBackend)?.diagnosticController = diagnosticController
+        (vulkanBackend as? VulkanLlamaBackend)?.diagnosticController = diagnosticController
+        localHttpServer.diagnosticController = diagnosticController
+        hfRepository.diagnosticController = diagnosticController
+        LifecycleDiagnosticBridge.controller = diagnosticController
+        diagnosticController.record(
+            module = DiagnosticSubsystem.ANDROID_LIFECYCLE,
+            eventType = "runtime_host_initialized",
+            severity = DiagnosticSeverity.INFO,
+            result = DiagnosticResult.PASS,
+            diagnosticDetails = mapOf(
+                "auto_initialize" to autoInitialize.toString(),
+                "notifications_granted" to BackgroundTaskRegistry.status.value.notificationsPermissionGranted.toString()
+            )
+        )
         if (autoInitialize) {
             startObserversAndRestore()
         }
@@ -512,7 +568,8 @@ class QuantRuntimeHost internal constructor(
             sessionManager = sessionManager,
             activeDownloadPartFileName = activeDownloadName,
             hfToken = token,
-            checkUpdatesOnline = checkUpdatesOnline
+            checkUpdatesOnline = checkUpdatesOnline,
+            diagnosticController = diagnosticController
         )
         withContext(Dispatchers.Main.immediate) {
             refreshLocalWeights()
@@ -950,6 +1007,17 @@ class QuantRuntimeHost internal constructor(
             return
         }
 
+        val downloadOpCtx = diagnosticController.beginOperation(
+            module = DiagnosticSubsystem.DOWNLOAD_MANAGER,
+            operationName = "model_download",
+            metadata = mapOf(
+                "repo" to repoId,
+                "file" to fileName
+            )
+        )
+        activeDownloadOpCtx = downloadOpCtx
+        lastDownloadMetricAtMs = 0L
+
         val partDiskName = "${repoId.replace("/", "_slash_")}__${fileName.substringAfterLast("/")}.part"
         val existingPart = hfRepository.resolveLocalFile(partDiskName)
         val existingPartBytes = existingPart?.length() ?: 0L
@@ -963,6 +1031,19 @@ class QuantRuntimeHost internal constructor(
                 val reqMb = (spaceCheck.totalRequiredWithBufferBytes / (1024L * 1024L)).coerceAtLeast(1L)
                 val availMb = (spaceCheck.availableBytes / (1024L * 1024L)).coerceAtLeast(0L)
                 val msg = "Insufficient storage for $fileName (~${reqMb}MB needed incl. safety buffer, ${availMb}MB free)."
+                diagnosticController.record(
+                    module = DiagnosticSubsystem.DOWNLOAD_MANAGER,
+                    eventType = "download_blocked_storage",
+                    severity = DiagnosticSeverity.WARNING,
+                    result = DiagnosticResult.FAIL,
+                    errorCode = DiagnosticErrorCode.INSUFFICIENT_STORAGE,
+                    operationContext = downloadOpCtx,
+                    diagnosticDetails = mapOf(
+                        "required_mb" to reqMb.toString(),
+                        "available_mb" to availMb.toString()
+                    )
+                )
+                activeDownloadOpCtx = null
                 _activeDownload.value = ActiveDownloadState(
                     modelId = modelId,
                     modelDisplayName = modelDisplayName,
@@ -985,6 +1066,19 @@ class QuantRuntimeHost internal constructor(
         hfRepository.cancelActiveHttpCall()
         _isOnline.value = hfRepository.isNetworkConnected()
         lastDownloadNotifyMs = 0L
+
+        diagnosticController.record(
+            module = DiagnosticSubsystem.DOWNLOAD_MANAGER,
+            eventType = "download_started",
+            severity = DiagnosticSeverity.INFO,
+            result = DiagnosticResult.PASS,
+            operationContext = downloadOpCtx,
+            diagnosticDetails = mapOf(
+                "resuming" to (existingPartBytes > 0L).toString(),
+                "existing_bytes" to existingPartBytes.toString(),
+                "expected_bytes" to initialTotalBytes.toString()
+            )
+        )
 
         _activeDownload.value = ActiveDownloadState(
             modelId = modelId,
@@ -1026,7 +1120,8 @@ class QuantRuntimeHost internal constructor(
                     expectedTotalBytes = initialTotalBytes,
                     expectedSha256 = expectedSha256,
                     modelId = modelId,
-                    modelDisplayName = modelDisplayName
+                    modelDisplayName = modelDisplayName,
+                    operationContext = downloadOpCtx
                 ) { sample ->
                     _activeDownload.update { current ->
                         current.copy(
@@ -1039,7 +1134,32 @@ class QuantRuntimeHost internal constructor(
                             pausedByThermal = false
                         )
                     }
+                    val now = System.currentTimeMillis()
+                    if (sample.speedBytesPerSec > 0L && (sample.completed || now - lastDownloadMetricAtMs >= 1_500L)) {
+                        lastDownloadMetricAtMs = now
+                        val mbPerSec = sample.speedBytesPerSec / (1024.0 * 1024.0)
+                        diagnosticController.metrics?.recordGauge(
+                            metricId = DiagnosticMetricId.DOWNLOAD_THROUGHPUT_MBPS,
+                            value = mbPerSec,
+                            operationId = downloadOpCtx.operationId,
+                            module = DiagnosticSubsystem.DOWNLOAD_MANAGER,
+                            tags = mapOf("file" to fileName)
+                        )
+                    }
                     if (sample.completed) {
+                        diagnosticController.record(
+                            module = DiagnosticSubsystem.DOWNLOAD_MANAGER,
+                            eventType = "download_completed",
+                            severity = DiagnosticSeverity.INFO,
+                            result = DiagnosticResult.PASS,
+                            operationContext = downloadOpCtx,
+                            diagnosticDetails = mapOf(
+                                "bytes_downloaded" to sample.bytesDownloaded.toString()
+                            )
+                        )
+                        if (activeDownloadOpCtx?.operationId == downloadOpCtx.operationId) {
+                            activeDownloadOpCtx = null
+                        }
                         ForegroundServiceLauncher.stopDownloadService(
                             appContext,
                             finalStatusText = "Completed: $fileName"
@@ -1047,7 +1167,6 @@ class QuantRuntimeHost internal constructor(
                         refreshLocalWeights()
                         _snackbarMessage.value = "Downloaded $fileName. Ready to load in Downloaded tab."
                     } else {
-                        val now = System.currentTimeMillis()
                         if (now - lastDownloadNotifyMs >= NOTIFICATION_UPDATE_INTERVAL_MS) {
                             lastDownloadNotifyMs = now
                             val current = _activeDownload.value
@@ -1071,6 +1190,16 @@ class QuantRuntimeHost internal constructor(
                 throw e
             } catch (e: HfAuthRequiredException) {
                 Log.w(HOST_TAG, "HF auth required for $repoId", e)
+                diagnosticController.record(
+                    module = DiagnosticSubsystem.DOWNLOAD_MANAGER,
+                    eventType = "download_auth_required",
+                    severity = DiagnosticSeverity.WARNING,
+                    result = DiagnosticResult.FAIL,
+                    errorCode = DiagnosticErrorCode.PERMISSION_DENIED,
+                    operationContext = downloadOpCtx,
+                    diagnosticDetails = mapOf("reason" to (e.message ?: "HF auth required"))
+                )
+                if (activeDownloadOpCtx?.operationId == downloadOpCtx.operationId) activeDownloadOpCtx = null
                 ForegroundServiceLauncher.stopDownloadService(appContext, "Auth required")
                 _activeDownload.update {
                     it.copy(
@@ -1080,6 +1209,16 @@ class QuantRuntimeHost internal constructor(
                 }
             } catch (e: InsufficientStorageException) {
                 Log.w(HOST_TAG, "Insufficient storage downloading $fileName: ${e.message}")
+                diagnosticController.record(
+                    module = DiagnosticSubsystem.DOWNLOAD_MANAGER,
+                    eventType = "download_failed_storage",
+                    severity = DiagnosticSeverity.ERROR,
+                    result = DiagnosticResult.FAIL,
+                    errorCode = DiagnosticErrorCode.INSUFFICIENT_STORAGE,
+                    operationContext = downloadOpCtx,
+                    diagnosticDetails = mapOf("reason" to (e.message ?: "Insufficient storage"))
+                )
+                if (activeDownloadOpCtx?.operationId == downloadOpCtx.operationId) activeDownloadOpCtx = null
                 ForegroundServiceLauncher.stopDownloadService(appContext, "Insufficient storage")
                 _activeDownload.update {
                     it.copy(
@@ -1091,6 +1230,16 @@ class QuantRuntimeHost internal constructor(
                 refreshLocalWeights()
             } catch (e: HfNetworkException) {
                 Log.e(HOST_TAG, "Network error downloading $fileName", e)
+                diagnosticController.record(
+                    module = DiagnosticSubsystem.DOWNLOAD_MANAGER,
+                    eventType = "download_failed_network",
+                    severity = DiagnosticSeverity.ERROR,
+                    result = DiagnosticResult.FAIL,
+                    errorCode = DiagnosticErrorCode.NETWORK_ERROR,
+                    operationContext = downloadOpCtx,
+                    diagnosticDetails = mapOf("reason" to (e.message ?: "Network error"))
+                )
+                if (activeDownloadOpCtx?.operationId == downloadOpCtx.operationId) activeDownloadOpCtx = null
                 ForegroundServiceLauncher.stopDownloadService(appContext, "Network error")
                 _activeDownload.update {
                     it.copy(
@@ -1101,6 +1250,16 @@ class QuantRuntimeHost internal constructor(
                 refreshLocalWeights()
             } catch (e: Exception) {
                 Log.e(HOST_TAG, "Stream download failed for $fileName", e)
+                diagnosticController.record(
+                    module = DiagnosticSubsystem.DOWNLOAD_MANAGER,
+                    eventType = "download_failed",
+                    severity = DiagnosticSeverity.ERROR,
+                    result = DiagnosticResult.FAIL,
+                    errorCode = DiagnosticErrorCode.NETWORK_ERROR,
+                    operationContext = downloadOpCtx,
+                    diagnosticDetails = mapOf("reason" to (e.localizedMessage ?: "Download failed"))
+                )
+                if (activeDownloadOpCtx?.operationId == downloadOpCtx.operationId) activeDownloadOpCtx = null
                 ForegroundServiceLauncher.stopDownloadService(appContext, "Download failed")
                 _activeDownload.update {
                     it.copy(
@@ -1117,6 +1276,15 @@ class QuantRuntimeHost internal constructor(
         downloadJob?.cancel()
         downloadJob = null
         hfRepository.cancelActiveHttpCall()
+        diagnosticController.record(
+            module = DiagnosticSubsystem.DOWNLOAD_MANAGER,
+            eventType = "download_paused",
+            severity = if (pausedByThermal) DiagnosticSeverity.WARNING else DiagnosticSeverity.INFO,
+            result = DiagnosticResult.WARNING,
+            errorCode = if (pausedByThermal) DiagnosticErrorCode.THERMAL_THROTTLED else DiagnosticErrorCode.NONE,
+            operationContext = activeDownloadOpCtx,
+            diagnosticDetails = mapOf("paused_by_thermal" to pausedByThermal.toString())
+        )
         _activeDownload.update {
             if (it.phase == DownloadPhase.DOWNLOADING) {
                 it.copy(
@@ -1140,6 +1308,15 @@ class QuantRuntimeHost internal constructor(
         downloadJob?.cancel()
         downloadJob = null
         hfRepository.cancelActiveHttpCall()
+        diagnosticController.record(
+            module = DiagnosticSubsystem.DOWNLOAD_MANAGER,
+            eventType = "download_cancelled",
+            severity = DiagnosticSeverity.INFO,
+            result = DiagnosticResult.WARNING,
+            errorCode = DiagnosticErrorCode.OPERATION_CANCELLED,
+            operationContext = activeDownloadOpCtx
+        )
+        activeDownloadOpCtx = null
         _activeDownload.value = ActiveDownloadState()
         ForegroundServiceLauncher.stopDownloadService(appContext, "Cancelled")
         refreshLocalWeights()
@@ -1532,11 +1709,31 @@ class QuantRuntimeHost internal constructor(
         }
         hostScope.launch {
             _snackbarMessage.value = "Verifying GGUF header & SHA-256 for ${file.displayFileName}..."
+            val verifyOpCtx = diagnosticController.beginOperation(
+                module = DiagnosticSubsystem.MODEL_MANAGER,
+                operationName = "model_integrity_check",
+                metadata = mapOf("file" to file.displayFileName)
+            )
             val result = orchestrator.verifyModelFile(
                 diskFile = diskFile,
                 expectedSizeBytes = file.expectedTotalBytes,
                 expectedSha256 = file.expectedSha256,
                 computeSha256 = true
+            )
+            diagnosticController.record(
+                module = DiagnosticSubsystem.MODEL_MANAGER,
+                eventType = "model_integrity_checked",
+                severity = if (result.isValid) DiagnosticSeverity.INFO else DiagnosticSeverity.ERROR,
+                result = if (result.isValid) DiagnosticResult.PASS else DiagnosticResult.FAIL,
+                errorCode = if (result.isValid) DiagnosticErrorCode.NONE else DiagnosticErrorCode.VERIFICATION_FAILED,
+                operationContext = verifyOpCtx,
+                durationMs = verifyOpCtx.elapsedMs(),
+                diagnosticDetails = buildMap {
+                    put("file", file.displayFileName)
+                    put("verdict", result.verdict.name)
+                    result.actualSha256?.take(12)?.let { put("sha256_prefix", it) }
+                    result.failureReason?.let { put("reason", it) }
+                }
             )
             refreshLocalWeights()
             _snackbarMessage.value = if (result.isValid) {
@@ -1556,6 +1753,18 @@ class QuantRuntimeHost internal constructor(
         val hasMappings = diskFile != null && MmapLifecycleRegistry.hasActiveMappings(diskFile)
 
         if (isCurrentlyLoaded || hasMappings) {
+            diagnosticController.record(
+                module = DiagnosticSubsystem.MODEL_MANAGER,
+                eventType = "model_delete_blocked_active_mmap",
+                severity = DiagnosticSeverity.WARNING,
+                result = DiagnosticResult.FAIL,
+                errorCode = DiagnosticErrorCode.FILE_LOCK_CONTENTION,
+                diagnosticDetails = mapOf(
+                    "file" to file.displayFileName,
+                    "loaded_in_runtime" to isCurrentlyLoaded.toString(),
+                    "active_mmap" to hasMappings.toString()
+                )
+            )
             if (diskFile != null) {
                 MmapLifecycleRegistry.recordBlockedDeleteAttempt(
                     file = diskFile,
@@ -1595,6 +1804,14 @@ class QuantRuntimeHost internal constructor(
             }
 
             if (diskFile != null && MmapLifecycleRegistry.canDeleteSafely(diskFile) !is SafeDeleteCheck.Allowed) {
+                diagnosticController.record(
+                    module = DiagnosticSubsystem.MODEL_MANAGER,
+                    eventType = "model_delete_blocked_lock",
+                    severity = DiagnosticSeverity.WARNING,
+                    result = DiagnosticResult.FAIL,
+                    errorCode = DiagnosticErrorCode.FILE_LOCK_CONTENTION,
+                    diagnosticDetails = mapOf("file" to file.displayFileName)
+                )
                 _snackbarMessage.value =
                     "Active mmap or lock still held on ${file.displayFileName}; retry after inference stops."
                 refreshLocalWeights()
@@ -1609,15 +1826,41 @@ class QuantRuntimeHost internal constructor(
         hostScope.launch {
             when (val outcome = hfRepository.deleteLocalWeightFileSafely(file.diskFileName)) {
                 is SafeDeleteOutcome.Deleted -> {
+                    diagnosticController.record(
+                        module = DiagnosticSubsystem.MODEL_MANAGER,
+                        eventType = "model_deleted",
+                        severity = DiagnosticSeverity.INFO,
+                        result = DiagnosticResult.PASS,
+                        diagnosticDetails = mapOf("file" to file.displayFileName)
+                    )
                     refreshLocalWeights()
                     _snackbarMessage.value = "Removed ${file.displayFileName} from device storage."
                 }
                 is SafeDeleteOutcome.BlockedActiveMapping -> {
+                    diagnosticController.record(
+                        module = DiagnosticSubsystem.MODEL_MANAGER,
+                        eventType = "model_delete_blocked_active_mmap",
+                        severity = DiagnosticSeverity.WARNING,
+                        result = DiagnosticResult.FAIL,
+                        errorCode = DiagnosticErrorCode.FILE_LOCK_CONTENTION,
+                        diagnosticDetails = mapOf(
+                            "file" to file.displayFileName,
+                            "active_lease_count" to outcome.activeLeaseCount.toString()
+                        )
+                    )
                     _pendingDeleteConfirmation.value = file
                     _snackbarMessage.value =
                         "Blocked deletion: ${outcome.activeLeaseCount} active mmap lease(s) still held."
                 }
                 is SafeDeleteOutcome.BlockedWriteLock -> {
+                    diagnosticController.record(
+                        module = DiagnosticSubsystem.MODEL_MANAGER,
+                        eventType = "model_delete_blocked_lock",
+                        severity = DiagnosticSeverity.WARNING,
+                        result = DiagnosticResult.FAIL,
+                        errorCode = DiagnosticErrorCode.FILE_LOCK_CONTENTION,
+                        diagnosticDetails = mapOf("file" to file.displayFileName)
+                    )
                     _snackbarMessage.value =
                         "Cannot delete ${file.displayFileName} while a download/write lock is active."
                 }
@@ -1625,6 +1868,17 @@ class QuantRuntimeHost internal constructor(
                     refreshLocalWeights()
                 }
                 is SafeDeleteOutcome.Failed -> {
+                    diagnosticController.record(
+                        module = DiagnosticSubsystem.MODEL_MANAGER,
+                        eventType = "model_delete_failed",
+                        severity = DiagnosticSeverity.ERROR,
+                        result = DiagnosticResult.FAIL,
+                        errorCode = DiagnosticErrorCode.INTERNAL_EXCEPTION,
+                        diagnosticDetails = mapOf(
+                            "file" to file.displayFileName,
+                            "reason" to outcome.reason
+                        )
+                    )
                     _snackbarMessage.value = outcome.reason
                 }
             }

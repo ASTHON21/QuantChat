@@ -36,6 +36,13 @@ enum class VulkanProbeStatus(val label: String) {
     PROBE_FAILED("Probe Failed")
 }
 
+data class VulkanMemoryHeapInfo(
+    val heapIndex: Int,
+    val sizeMb: Long,
+    val isDeviceLocal: Boolean,
+    val isMultiInstance: Boolean = false
+)
+
 data class VulkanProbeResult(
     val status: VulkanProbeStatus,
     val nativeLibraryLoaded: Boolean = false,
@@ -55,7 +62,8 @@ data class VulkanProbeResult(
     val operatorSelfTestPassed: Boolean = false,
     val selfTestSummary: String = "Not probed",
     val reason: String? = null,
-    val probedAtMs: Long = System.currentTimeMillis()
+    val probedAtMs: Long = System.currentTimeMillis(),
+    val memoryHeaps: List<VulkanMemoryHeapInfo> = emptyList()
 ) {
     val isUsableForInference: Boolean
         get() = status == VulkanProbeStatus.AVAILABLE &&

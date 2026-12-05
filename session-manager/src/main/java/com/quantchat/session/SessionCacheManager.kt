@@ -306,6 +306,12 @@ data class SessionCacheMetadata(
 
 class SessionCacheManager(private val sessionsDir: File) {
 
+    @Volatile
+    var diagnosticController: com.quantchat.diagnostics.DiagnosticController? = null
+
+    @Volatile
+    var activeOperationContext: com.quantchat.diagnostics.DiagnosticOperationContext? = null
+
     init {
         if (!sessionsDir.exists()) {
             sessionsDir.mkdirs()
@@ -475,18 +481,29 @@ class SessionCacheManager(private val sessionsDir: File) {
         val sessionFile = snapshotFile(threadId)
         val manifestFile = manifestFile(threadId)
         val legacyMeta = metaFile(threadId)
+        val ctrl = diagnosticController
+        val opCtx = activeOperationContext
 
         if (!sessionFile.exists()) {
             if (manifestFile.exists() || legacyMeta.exists()) {
                 runCatching { manifestFile.delete() }
                 runCatching { legacyMeta.delete() }
             }
+            ctrl?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.SESSION_MANAGER,
+                eventType = "session_snapshot_absent",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.DEBUG,
+                result = com.quantchat.diagnostics.DiagnosticResult.NOT_TESTED,
+                operationContext = opCtx,
+                diagnosticDetails = mapOf("thread_id" to threadId)
+            )
             return@withContext SessionRestoreOutcome(metadata = null, invalidation = null)
         }
 
         if (!manifestFile.exists()) {
             val hadLegacy = legacyMeta.exists()
             invalidateThread(threadId)
+            val reasonCode = if (hadLegacy) "LEGACY_FORMAT" else "MISSING_MANIFEST"
             val event = if (hadLegacy) {
                 SessionInvalidationEvent(
                     threadId = threadId,
@@ -500,6 +517,15 @@ class SessionCacheManager(private val sessionsDir: File) {
                     humanMessage = "KV cache manifest missing; cleared stale cache and will rebuild."
                 )
             }
+            ctrl?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.SESSION_MANAGER,
+                eventType = "session_corrupted",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.WARNING,
+                result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.SESSION_CORRUPTED,
+                operationContext = opCtx,
+                diagnosticDetails = mapOf("thread_id" to threadId, "reason_code" to reasonCode)
+            )
             return@withContext SessionRestoreOutcome(metadata = null, invalidation = event)
         }
 
@@ -507,6 +533,15 @@ class SessionCacheManager(private val sessionsDir: File) {
         val savedManifest = manifestText?.let { SessionCacheManifest.fromJson(it) }
         if (savedManifest == null) {
             invalidateThread(threadId)
+            ctrl?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.SESSION_MANAGER,
+                eventType = "session_corrupted",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.WARNING,
+                result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.SESSION_CORRUPTED,
+                operationContext = opCtx,
+                diagnosticDetails = mapOf("thread_id" to threadId, "reason_code" to "CORRUPT_MANIFEST")
+            )
             return@withContext SessionRestoreOutcome(
                 metadata = null,
                 invalidation = SessionInvalidationEvent(
@@ -519,6 +554,19 @@ class SessionCacheManager(private val sessionsDir: File) {
 
         if (savedManifest.schemaVersion != KvCacheFingerprintSpec.CURRENT_MANIFEST_SCHEMA_VERSION) {
             invalidateThread(threadId)
+            ctrl?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.SESSION_MANAGER,
+                eventType = "session_compatibility_failed",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.WARNING,
+                result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.SESSION_CORRUPTED,
+                operationContext = opCtx,
+                diagnosticDetails = mapOf(
+                    "thread_id" to threadId,
+                    "reason_code" to "SCHEMA_MISMATCH",
+                    "saved_schema" to savedManifest.schemaVersion.toString()
+                )
+            )
             return@withContext SessionRestoreOutcome(
                 metadata = null,
                 invalidation = SessionInvalidationEvent(
@@ -536,6 +584,15 @@ class SessionCacheManager(private val sessionsDir: File) {
             val reasonCode = mismatch?.first ?: "FINGERPRINT_MISMATCH"
             val reasonMsg = mismatch?.second
                 ?: "Session configuration changed; cleared stale KV cache and will rebuild."
+            ctrl?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.SESSION_MANAGER,
+                eventType = "session_compatibility_failed",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.WARNING,
+                result = com.quantchat.diagnostics.DiagnosticResult.WARNING,
+                errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.SESSION_CORRUPTED,
+                operationContext = opCtx,
+                diagnosticDetails = mapOf("thread_id" to threadId, "reason_code" to reasonCode)
+            )
             return@withContext SessionRestoreOutcome(
                 metadata = null,
                 invalidation = SessionInvalidationEvent(
@@ -553,6 +610,15 @@ class SessionCacheManager(private val sessionsDir: File) {
 
         if (loadedCount == null || loadedCount < 0) {
             invalidateThread(threadId)
+            ctrl?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.SESSION_MANAGER,
+                eventType = "session_restoration_failed",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.ERROR,
+                result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.SESSION_CORRUPTED,
+                operationContext = opCtx,
+                diagnosticDetails = mapOf("thread_id" to threadId, "reason_code" to "NATIVE_LOAD_FAILED")
+            )
             return@withContext SessionRestoreOutcome(
                 metadata = null,
                 invalidation = SessionInvalidationEvent(
@@ -562,6 +628,21 @@ class SessionCacheManager(private val sessionsDir: File) {
                 )
             )
         }
+
+        // Verified: manifest schema + spec fingerprint matched AND native runtime confirmed loadedCount >= 0
+        ctrl?.record(
+            module = com.quantchat.diagnostics.DiagnosticSubsystem.SESSION_MANAGER,
+            eventType = "session_restored_verified",
+            severity = com.quantchat.diagnostics.DiagnosticSeverity.INFO,
+            result = com.quantchat.diagnostics.DiagnosticResult.PASS,
+            operationContext = opCtx,
+            diagnosticDetails = mapOf(
+                "thread_id" to threadId,
+                "cached_tokens" to loadedCount.toString(),
+                "manifest_tokens" to savedManifest.cachedTokens.toString(),
+                "backend_type" to savedManifest.spec.backendType
+            )
+        )
 
         val metadata = SessionCacheMetadata(
             threadId = threadId,
@@ -680,7 +761,21 @@ class SessionCacheManager(private val sessionsDir: File) {
 
         val result = runCatching {
             backend.saveSession(sessionId, sessionFile.absolutePath, maxTokens)
-        }.getOrNull() ?: return@withContext null
+        }.getOrElse { err ->
+            diagnosticController?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.SESSION_MANAGER,
+                eventType = "session_save_failed",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.WARNING,
+                result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.SESSION_CORRUPTED,
+                operationContext = activeOperationContext,
+                diagnosticDetails = mapOf(
+                    "thread_id" to threadId,
+                    "error" to (err.message ?: err::class.simpleName.orEmpty())
+                )
+            )
+            return@withContext null
+        }
 
         val nowMs = System.currentTimeMillis()
         val existingCreated = runCatching {
@@ -706,6 +801,20 @@ class SessionCacheManager(private val sessionsDir: File) {
                 legacyMeta.delete()
             }
         }
+
+        diagnosticController?.record(
+            module = com.quantchat.diagnostics.DiagnosticSubsystem.SESSION_MANAGER,
+            eventType = "session_save_completed",
+            severity = com.quantchat.diagnostics.DiagnosticSeverity.INFO,
+            result = com.quantchat.diagnostics.DiagnosticResult.PASS,
+            operationContext = activeOperationContext,
+            diagnosticDetails = mapOf(
+                "thread_id" to threadId,
+                "cached_tokens" to result.tokensSaved.toString(),
+                "turn_count" to turnCount.toString(),
+                "backend_type" to spec.backendType
+            )
+        )
 
         SessionCacheMetadata(
             threadId = threadId,

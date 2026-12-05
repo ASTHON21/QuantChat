@@ -16,7 +16,8 @@ data class CpuCoreInfo(
     val capacity: Int?,
     val maxFreqKhz: Int?,
     val currentFreqKhz: Int?,
-    val tier: CpuCoreTier
+    val tier: CpuCoreTier,
+    val minFreqKhz: Int? = null
 )
 
 data class CpuClusterGroup(
@@ -34,7 +35,8 @@ data class RawCpuCoreSample(
     val capacity: Int?,
     val maxFreqKhz: Int?,
     val currentFreqKhz: Int?,
-    val readRestricted: Boolean = false
+    val readRestricted: Boolean = false,
+    val minFreqKhz: Int? = null
 )
 
 object CpuTopologyParser {
@@ -104,6 +106,11 @@ object CpuTopologyParser {
                     ?: readSmallIntOrText(File(cpuDir, "cpufreq/scaling_max_freq")) { anyRestricted = true }
                 )?.toIntOrNull()?.takeIf { it > 0 }
 
+            val minFreq = (
+                readSmallIntOrText(File(cpuDir, "cpufreq/cpuinfo_min_freq")) { anyRestricted = true }
+                    ?: readSmallIntOrText(File(cpuDir, "cpufreq/scaling_min_freq")) { anyRestricted = true }
+                )?.toIntOrNull()?.takeIf { it > 0 }
+
             val curFreq = readSmallIntOrText(File(cpuDir, "cpufreq/scaling_cur_freq")) { anyRestricted = true }
                 ?.toIntOrNull()
                 ?.takeIf { it > 0 }
@@ -120,7 +127,8 @@ object CpuTopologyParser {
                 capacity = cap,
                 maxFreqKhz = maxFreq,
                 currentFreqKhz = curFreq,
-                readRestricted = anyRestricted
+                readRestricted = anyRestricted,
+                minFreqKhz = minFreq
             )
         }
 
@@ -177,7 +185,8 @@ object CpuTopologyParser {
                 capacity = sample.capacity,
                 maxFreqKhz = sample.maxFreqKhz,
                 currentFreqKhz = sample.currentFreqKhz,
-                tier = tier
+                tier = tier,
+                minFreqKhz = sample.minFreqKhz
             )
         }
 

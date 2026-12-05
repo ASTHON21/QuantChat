@@ -49,20 +49,44 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
-      - name: Resolve Release Version Metadata
+      - name: Resolve & Validate 4-Segment Version Metadata
         id: version
         shell: bash
         run: |
+          set -euo pipefail
           VERSION_NAME=$(grep '^VERSION_NAME=' version.properties | cut -d'=' -f2 | tr -d '[:space:]')
           VERSION_CODE=$(grep '^VERSION_CODE=' version.properties | cut -d'=' -f2 | tr -d '[:space:]')
+
+          if ! [[ "$VERSION_NAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error file=version.properties::VERSION_NAME='$VERSION_NAME' must match 4-segment format UI.Core.Diagnostics.Security (e.g., 2.15.0.1)."
+            exit 1
+          fi
+          if ! [[ "$VERSION_CODE" =~ ^[0-9]+$ ]] || [ "$VERSION_CODE" -le 0 ]; then
+            echo "::error file=version.properties::VERSION_CODE='$VERSION_CODE' must be a positive integer."
+            exit 1
+          fi
+
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             RELEASE_TAG="${GITHUB_REF_NAME}"
+            if [ "${RELEASE_TAG}" != "v${VERSION_NAME}" ]; then
+              echo "::warning::Git tag '${RELEASE_TAG}' differs from version.properties 'v${VERSION_NAME}'."
+            fi
           else
             RELEASE_TAG="v${VERSION_NAME}"
           fi
+
+          if ! grep -q "^## v${VERSION_NAME}\b" CHANGELOG.md; then
+            echo "::warning file=CHANGELOG.md::Missing '## v${VERSION_NAME}' section in CHANGELOG.md. Release notes will fall back to recent git commits."
+          fi
+
+          IFS='.' read -r VER_UI VER_CORE VER_DIAG VER_SEC <<< "$VERSION_NAME"
           echo "VERSION_NAME=${VERSION_NAME}" >> "$GITHUB_ENV"
           echo "VERSION_CODE=${VERSION_CODE}" >> "$GITHUB_ENV"
           echo "RELEASE_TAG=${RELEASE_TAG}" >> "$GITHUB_ENV"
+          echo "VER_UI=${VER_UI}" >> "$GITHUB_ENV"
+          echo "VER_CORE=${VER_CORE}" >> "$GITHUB_ENV"
+          echo "VER_DIAG=${VER_DIAG}" >> "$GITHUB_ENV"
+          echo "VER_SEC=${VER_SEC}" >> "$GITHUB_ENV"
 
       - name: Generate debug keystore for CI signing
         shell: bash
@@ -235,6 +259,7 @@ jobs:
               "| Field | Value |",
               "|---|---|",
               f"| Version | `{ver_name}` (Build `{ver_code}`) |",
+              f"| 4-Axis Breakdown | UI `{os.environ.get('VER_UI', '?')}` · Core `{os.environ.get('VER_CORE', '?')}` · Diagnostics `{os.environ.get('VER_DIAG', '?')}` · Security `{os.environ.get('VER_SEC', '?')}` |",
               f"| Commit | `{sha}` |",
               "| Android SDK | Min API 24 / Target API 36 |",
               "| Native Engine | `llama.cpp` CPU (`llamacpp-kotlin 0.4.0`, `arm64-v8a`/`x86_64`) + Vulkan GPU (`arm64-v8a`, auto CPU fallback) |",

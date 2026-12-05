@@ -11,6 +11,12 @@ import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.quantchat.diagnostics.DiagnosticController
+import com.quantchat.diagnostics.DiagnosticErrorCode
+import com.quantchat.diagnostics.DiagnosticOperationContext
+import com.quantchat.diagnostics.DiagnosticResult
+import com.quantchat.diagnostics.DiagnosticSeverity
+import com.quantchat.diagnostics.DiagnosticSubsystem
 import com.quantchat.engine.core.AcceleratorPreference
 import com.quantchat.engine.core.CpuScheduleMode
 import com.quantchat.engine.core.MmapLifecycleRegistry
@@ -106,6 +112,9 @@ class HuggingFaceModelRepository(private val context: Context) {
 
     @Volatile
     private var activeCall: Call? = null
+
+    @Volatile
+    var diagnosticController: DiagnosticController? = null
 
     val hfTokenFlow: Flow<String> = context.hfDataStore.data.map { prefs ->
         prefs[KEY_HF_TOKEN].orEmpty()
@@ -270,114 +279,158 @@ class HuggingFaceModelRepository(private val context: Context) {
         StorageSpaceChecker.checkSpaceForBytes(modelsDir, totalTargetBytes, existingPartialBytes)
 
     suspend fun importLocalGgufUri(uri: Uri): LocalWeightFile = withContext(Dispatchers.IO) {
+        val opCtx = diagnosticController?.beginOperation(
+            module = DiagnosticSubsystem.MODEL_MANAGER,
+            operationName = "model_import_saf"
+        )
         val resolver = context.contentResolver
         var displayName = "imported_model.gguf"
         var declaredSize = 0L
 
-        resolver.query(uri, null, null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
-                if (nameIdx >= 0) {
-                    cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { displayName = it }
-                }
-                if (sizeIdx >= 0) {
-                    declaredSize = cursor.getLong(sizeIdx)
-                }
-            }
-        }
-
-        if (!displayName.endsWith(".gguf", ignoreCase = true)) {
-            throw IOException("Selected file \"$displayName\" is not a .gguf model file.")
-        }
-
-        if (declaredSize > 0L) {
-            val space = StorageSpaceChecker.checkSpaceForBytes(modelsDir, declaredSize)
-            if (!space.hasEnoughSpace) {
-                val reqMb = (space.totalRequiredWithBufferBytes / (1024L * 1024L)).coerceAtLeast(1L)
-                val availMb = (space.availableBytes / (1024L * 1024L)).coerceAtLeast(0L)
-                throw InsufficientStorageException(
-                    message = "Insufficient storage to import $displayName (~${reqMb}MB needed with safety buffer, ${availMb}MB available).",
-                    requiredMb = reqMb,
-                    availableMb = availMb
-                )
-            }
-        }
-
-        val safeLeaf = displayName.substringAfterLast("/").replace(Regex("[^A-Za-z0-9._-]"), "_")
-        val diskName = "local__$safeLeaf"
-        val finalFile = File(modelsDir, diskName)
-        val partFile = File(modelsDir, "$diskName.part")
-
-        if (MmapLifecycleRegistry.hasActiveMappings(finalFile)) {
-            throw IOException("Cannot overwrite $safeLeaf while it has active mmap mappings. Unload the model first.")
-        }
-
-        val partWriteLock = MmapLifecycleRegistry.acquireExclusiveWriteLock(partFile)
-            ?: throw IOException("Another write operation is already active for $safeLeaf.")
-        val finalWriteLock = MmapLifecycleRegistry.acquireExclusiveWriteLock(finalFile)
-        if (finalWriteLock == null) {
-            MmapLifecycleRegistry.releaseExclusiveWriteLock(partWriteLock)
-            throw IOException("Target model $safeLeaf is locked or mapped; unload before importing.")
-        }
-
         try {
-            resolver.openInputStream(uri)?.use { input ->
-                val header = ByteArray(4)
-                val headerRead = input.read(header)
-                val isGgufMagic = headerRead == 4 &&
-                    header[0] == 'G'.code.toByte() &&
-                    header[1] == 'G'.code.toByte() &&
-                    header[2] == 'U'.code.toByte() &&
-                    header[3] == 'F'.code.toByte()
-                if (!isGgufMagic) {
-                    throw IOException("Invalid GGUF header in \"$displayName\". Make sure this is an uncorrupted GGUF checkpoint.")
-                }
-
-                FileOutputStream(partFile, false).use { out ->
-                    out.write(header, 0, 4)
-                    val buffer = ByteArray(64 * 1024)
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-                        val read = input.read(buffer)
-                        if (read == -1) break
-                        out.write(buffer, 0, read)
+            resolver.query(uri, null, null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (nameIdx >= 0) {
+                        cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { displayName = it }
                     }
-                    out.flush()
+                    if (sizeIdx >= 0) {
+                        declaredSize = cursor.getLong(sizeIdx)
+                    }
                 }
-            } ?: throw IOException("Unable to open selected file stream.")
-
-            val verification = ModelFileVerifier.verifyComplete(
-                file = partFile,
-                expectedSizeBytes = declaredSize.takeIf { it > 0L },
-                expectedSha256 = null,
-                computeSha256 = true
-            )
-            if (!verification.isValid) {
-                runCatching { partFile.delete() }
-                throw IOException(verification.failureReason ?: "Imported GGUF failed integrity verification.")
             }
 
-            if (finalFile.exists()) finalFile.delete()
-            if (!partFile.renameTo(finalFile)) {
-                throw IOException("Failed to finalize imported model in app storage.")
+            if (!displayName.endsWith(".gguf", ignoreCase = true)) {
+                throw IOException("Selected file \"$displayName\" is not a .gguf model file.")
             }
-            DownloadCheckpointStore.writeVerifiedManifest(finalFile, verification)
 
-            val savedManifest = DownloadCheckpointStore.readVerifiedManifest(finalFile)
-            LocalWeightFile(
-                diskFileName = finalFile.name,
-                displayFileName = safeLeaf,
-                repoId = "Local Import",
-                sizeBytes = finalFile.length().coerceAtLeast(declaredSize),
-                isPartial = false,
-                downloadUrl = null,
-                expectedSha256 = verification.actualSha256,
-                verifiedManifest = savedManifest
+            if (declaredSize > 0L) {
+                val space = StorageSpaceChecker.checkSpaceForBytes(modelsDir, declaredSize)
+                if (!space.hasEnoughSpace) {
+                    val reqMb = (space.totalRequiredWithBufferBytes / (1024L * 1024L)).coerceAtLeast(1L)
+                    val availMb = (space.availableBytes / (1024L * 1024L)).coerceAtLeast(0L)
+                    throw InsufficientStorageException(
+                        message = "Insufficient storage to import $displayName (~${reqMb}MB needed with safety buffer, ${availMb}MB available).",
+                        requiredMb = reqMb,
+                        availableMb = availMb
+                    )
+                }
+            }
+
+            val safeLeaf = displayName.substringAfterLast("/").replace(Regex("[^A-Za-z0-9._-]"), "_")
+            val diskName = "local__$safeLeaf"
+            val finalFile = File(modelsDir, diskName)
+            val partFile = File(modelsDir, "$diskName.part")
+
+            if (MmapLifecycleRegistry.hasActiveMappings(finalFile)) {
+                throw IOException("Cannot overwrite $safeLeaf while it has active mmap mappings. Unload the model first.")
+            }
+
+            val partWriteLock = MmapLifecycleRegistry.acquireExclusiveWriteLock(partFile)
+                ?: throw IOException("Another write operation is already active for $safeLeaf.")
+            val finalWriteLock = MmapLifecycleRegistry.acquireExclusiveWriteLock(finalFile)
+            if (finalWriteLock == null) {
+                MmapLifecycleRegistry.releaseExclusiveWriteLock(partWriteLock)
+                throw IOException("Target model $safeLeaf is locked or mapped; unload before importing.")
+            }
+
+            try {
+                resolver.openInputStream(uri)?.use { input ->
+                    val header = ByteArray(4)
+                    val headerRead = input.read(header)
+                    val isGgufMagic = headerRead == 4 &&
+                        header[0] == 'G'.code.toByte() &&
+                        header[1] == 'G'.code.toByte() &&
+                        header[2] == 'U'.code.toByte() &&
+                        header[3] == 'F'.code.toByte()
+                    if (!isGgufMagic) {
+                        throw IOException("Invalid GGUF header in \"$displayName\". Make sure this is an uncorrupted GGUF checkpoint.")
+                    }
+
+                    FileOutputStream(partFile, false).use { out ->
+                        out.write(header, 0, 4)
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val read = input.read(buffer)
+                            if (read == -1) break
+                            out.write(buffer, 0, read)
+                        }
+                        out.flush()
+                    }
+                } ?: throw IOException("Unable to open selected file stream.")
+
+                val verification = ModelFileVerifier.verifyComplete(
+                    file = partFile,
+                    expectedSizeBytes = declaredSize.takeIf { it > 0L },
+                    expectedSha256 = null,
+                    computeSha256 = true
+                )
+                if (!verification.isValid) {
+                    runCatching { partFile.delete() }
+                    throw IOException(verification.failureReason ?: "Imported GGUF failed integrity verification.")
+                }
+
+                if (finalFile.exists()) finalFile.delete()
+                if (!partFile.renameTo(finalFile)) {
+                    throw IOException("Failed to finalize imported model in app storage.")
+                }
+                DownloadCheckpointStore.writeVerifiedManifest(finalFile, verification)
+
+                val savedManifest = DownloadCheckpointStore.readVerifiedManifest(finalFile)
+                val importedSize = finalFile.length().coerceAtLeast(declaredSize)
+                diagnosticController?.record(
+                    module = DiagnosticSubsystem.MODEL_MANAGER,
+                    eventType = "model_imported_saf",
+                    severity = DiagnosticSeverity.INFO,
+                    result = DiagnosticResult.PASS,
+                    operationContext = opCtx,
+                    durationMs = opCtx?.elapsedMs(),
+                    diagnosticDetails = mapOf(
+                        "file" to safeLeaf,
+                        "size_bytes" to importedSize.toString(),
+                        "sha256_prefix" to (verification.actualSha256?.take(12) ?: "")
+                    )
+                )
+                LocalWeightFile(
+                    diskFileName = finalFile.name,
+                    displayFileName = safeLeaf,
+                    repoId = "Local Import",
+                    sizeBytes = importedSize,
+                    isPartial = false,
+                    downloadUrl = null,
+                    expectedSha256 = verification.actualSha256,
+                    verifiedManifest = savedManifest
+                )
+            } finally {
+                MmapLifecycleRegistry.releaseExclusiveWriteLock(finalWriteLock)
+                MmapLifecycleRegistry.releaseExclusiveWriteLock(partWriteLock)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val msg = e.message.orEmpty()
+            val errCode = when {
+                e is InsufficientStorageException -> DiagnosticErrorCode.INSUFFICIENT_STORAGE
+                msg.contains("mmap", ignoreCase = true) || msg.contains("locked", ignoreCase = true) -> DiagnosticErrorCode.FILE_LOCK_CONTENTION
+                msg.contains("integrity", ignoreCase = true) -> DiagnosticErrorCode.VERIFICATION_FAILED
+                else -> DiagnosticErrorCode.INVALID_ARTIFACT
+            }
+            diagnosticController?.record(
+                module = DiagnosticSubsystem.MODEL_MANAGER,
+                eventType = "model_import_failed",
+                severity = DiagnosticSeverity.ERROR,
+                result = DiagnosticResult.FAIL,
+                errorCode = errCode,
+                operationContext = opCtx,
+                durationMs = opCtx?.elapsedMs(),
+                diagnosticDetails = mapOf(
+                    "file" to displayName,
+                    "reason" to (e.message ?: e.javaClass.simpleName)
+                )
             )
-        } finally {
-            MmapLifecycleRegistry.releaseExclusiveWriteLock(finalWriteLock)
-            MmapLifecycleRegistry.releaseExclusiveWriteLock(partWriteLock)
+            throw e
         }
     }
 
@@ -443,7 +496,21 @@ class HuggingFaceModelRepository(private val context: Context) {
 
     suspend fun searchGgufModels(query: String, token: String?): List<HubModelItem> =
         withContext(Dispatchers.IO) {
+            val opCtx = diagnosticController?.beginOperation(
+                module = DiagnosticSubsystem.MODEL_MANAGER,
+                operationName = "hub_model_search",
+                metadata = mapOf("query_length" to query.trim().length.toString())
+            )
             if (!isNetworkConnected()) {
+                diagnosticController?.record(
+                    module = DiagnosticSubsystem.MODEL_MANAGER,
+                    eventType = "hub_search_failed",
+                    severity = DiagnosticSeverity.WARNING,
+                    result = DiagnosticResult.FAIL,
+                    errorCode = DiagnosticErrorCode.NETWORK_ERROR,
+                    operationContext = opCtx,
+                    diagnosticDetails = mapOf("reason" to "network_offline")
+                )
                 throw HfNetworkException("No active internet connection. Connect to Wi-Fi or cellular data to search Hugging Face Hub.")
             }
             val encoded = URLEncoder.encode(query.trim(), "UTF-8")
@@ -455,45 +522,98 @@ class HuggingFaceModelRepository(private val context: Context) {
                 reqBuilder.header("Authorization", "Bearer ${token.trim()}")
             }
 
-            client.newCall(reqBuilder.build()).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    throw HfNetworkException("Hugging Face Hub returned HTTP ${resp.code}.")
-                }
-                val body = resp.body?.string().orEmpty()
-                val arr = JSONArray(body)
-                buildList {
-                    for (i in 0 until arr.length()) {
-                        val obj = arr.optJSONObject(i) ?: continue
-                        val repoId = obj.optString("id").takeIf { it.isNotBlank() } ?: continue
-                        val author = repoId.substringBefore("/", "huggingface")
-                        val shortName = repoId.substringAfter("/", repoId)
-                        val gatedRaw = obj.opt("gated")
-                        val isGated = gatedRaw != null && gatedRaw != false && gatedRaw != JSONObject.NULL && gatedRaw.toString() != "false"
-                        val downloads = obj.optLong("downloads", 0L)
-                        val likes = obj.optLong("likes", 0L)
-                        val inferredParams = inferParamsLabel(shortName)
-                        add(
-                            HubModelItem(
-                                id = "hub_${repoId.replace("/", "_")}",
-                                displayName = shortName,
-                                paramsLabel = inferredParams,
-                                repoId = repoId,
-                                authorOrg = author,
-                                summary = "Official / Hub GGUF repository · ${formatCompactCount(downloads)} downloads · ${formatCompactCount(likes)} likes",
-                                isGated = isGated,
-                                isCurated = false,
-                                downloadsCount = downloads,
-                                likesCount = likes
-                            )
+            try {
+                client.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        diagnosticController?.record(
+                            module = DiagnosticSubsystem.MODEL_MANAGER,
+                            eventType = "hub_search_failed",
+                            severity = DiagnosticSeverity.ERROR,
+                            result = DiagnosticResult.FAIL,
+                            errorCode = DiagnosticErrorCode.NETWORK_ERROR,
+                            operationContext = opCtx,
+                            durationMs = opCtx?.elapsedMs(),
+                            diagnosticDetails = mapOf("http_code" to resp.code.toString())
                         )
+                        throw HfNetworkException("Hugging Face Hub returned HTTP ${resp.code}.")
                     }
+                    val body = resp.body?.string().orEmpty()
+                    val arr = JSONArray(body)
+                    val items = buildList {
+                        for (i in 0 until arr.length()) {
+                            val obj = arr.optJSONObject(i) ?: continue
+                            val repoId = obj.optString("id").takeIf { it.isNotBlank() } ?: continue
+                            val author = repoId.substringBefore("/", "huggingface")
+                            val shortName = repoId.substringAfter("/", repoId)
+                            val gatedRaw = obj.opt("gated")
+                            val isGated = gatedRaw != null && gatedRaw != false && gatedRaw != JSONObject.NULL && gatedRaw.toString() != "false"
+                            val downloads = obj.optLong("downloads", 0L)
+                            val likes = obj.optLong("likes", 0L)
+                            val inferredParams = inferParamsLabel(shortName)
+                            add(
+                                HubModelItem(
+                                    id = "hub_${repoId.replace("/", "_")}",
+                                    displayName = shortName,
+                                    paramsLabel = inferredParams,
+                                    repoId = repoId,
+                                    authorOrg = author,
+                                    summary = "Official / Hub GGUF repository · ${formatCompactCount(downloads)} downloads · ${formatCompactCount(likes)} likes",
+                                    isGated = isGated,
+                                    isCurated = false,
+                                    downloadsCount = downloads,
+                                    likesCount = likes
+                                )
+                            )
+                        }
+                    }
+                    diagnosticController?.record(
+                        module = DiagnosticSubsystem.MODEL_MANAGER,
+                        eventType = "hub_search_completed",
+                        severity = DiagnosticSeverity.INFO,
+                        result = DiagnosticResult.PASS,
+                        operationContext = opCtx,
+                        durationMs = opCtx?.elapsedMs(),
+                        diagnosticDetails = mapOf(
+                            "result_count" to items.size.toString(),
+                            "authenticated" to (!token.isNullOrBlank()).toString()
+                        )
+                    )
+                    items
                 }
+            } catch (e: HfNetworkException) {
+                throw e
+            } catch (e: Exception) {
+                diagnosticController?.record(
+                    module = DiagnosticSubsystem.MODEL_MANAGER,
+                    eventType = "hub_search_failed",
+                    severity = DiagnosticSeverity.ERROR,
+                    result = DiagnosticResult.FAIL,
+                    errorCode = DiagnosticErrorCode.NETWORK_ERROR,
+                    operationContext = opCtx,
+                    durationMs = opCtx?.elapsedMs(),
+                    diagnosticDetails = mapOf("reason" to (e.message ?: e.javaClass.simpleName))
+                )
+                throw e
             }
         }
 
     suspend fun fetchModelGgufFiles(repoId: String, token: String?): List<ModelFileArtifact> =
         withContext(Dispatchers.IO) {
+            val opCtx = diagnosticController?.beginOperation(
+                module = DiagnosticSubsystem.MODEL_MANAGER,
+                operationName = "repo_metadata_fetch",
+                metadata = mapOf("repo_id" to repoId)
+            )
             if (!isNetworkConnected()) {
+                diagnosticController?.record(
+                    module = DiagnosticSubsystem.MODEL_MANAGER,
+                    eventType = "repo_metadata_failed",
+                    severity = DiagnosticSeverity.WARNING,
+                    result = DiagnosticResult.FAIL,
+                    errorCode = DiagnosticErrorCode.NETWORK_ERROR,
+                    operationContext = opCtx,
+                    diagnosticDetails = mapOf("repo_id" to repoId, "reason" to "network_offline")
+                )
                 throw HfNetworkException("Network offline. Connect to inspect repository files.")
             }
             val url = "https://huggingface.co/api/models/$repoId?blobs=true"
@@ -504,52 +624,113 @@ class HuggingFaceModelRepository(private val context: Context) {
                 reqBuilder.header("Authorization", "Bearer ${token.trim()}")
             }
 
-            client.newCall(reqBuilder.build()).execute().use { resp ->
-                if (resp.code == 401 || resp.code == 403) {
-                    throw HfAuthRequiredException("Repository $repoId requires a Hugging Face Access Token (HTTP ${resp.code}).")
-                }
-                if (!resp.isSuccessful) {
-                    throw HfNetworkException("Failed to inspect $repoId (HTTP ${resp.code}).")
-                }
-                val body = resp.body?.string().orEmpty()
-                val json = JSONObject(body)
-                val gatedVal = json.opt("gated")
-                val isGated = gatedVal != null && gatedVal != false && gatedVal != JSONObject.NULL && gatedVal.toString() != "false"
+            try {
+                client.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (resp.code == 401 || resp.code == 403) {
+                        diagnosticController?.record(
+                            module = DiagnosticSubsystem.MODEL_MANAGER,
+                            eventType = "repo_metadata_failed",
+                            severity = DiagnosticSeverity.WARNING,
+                            result = DiagnosticResult.FAIL,
+                            errorCode = DiagnosticErrorCode.PERMISSION_DENIED,
+                            operationContext = opCtx,
+                            durationMs = opCtx?.elapsedMs(),
+                            diagnosticDetails = mapOf("repo_id" to repoId, "http_code" to resp.code.toString())
+                        )
+                        throw HfAuthRequiredException("Repository $repoId requires a Hugging Face Access Token (HTTP ${resp.code}).")
+                    }
+                    if (!resp.isSuccessful) {
+                        diagnosticController?.record(
+                            module = DiagnosticSubsystem.MODEL_MANAGER,
+                            eventType = "repo_metadata_failed",
+                            severity = DiagnosticSeverity.ERROR,
+                            result = DiagnosticResult.FAIL,
+                            errorCode = DiagnosticErrorCode.NETWORK_ERROR,
+                            operationContext = opCtx,
+                            durationMs = opCtx?.elapsedMs(),
+                            diagnosticDetails = mapOf("repo_id" to repoId, "http_code" to resp.code.toString())
+                        )
+                        throw HfNetworkException("Failed to inspect $repoId (HTTP ${resp.code}).")
+                    }
+                    val body = resp.body?.string().orEmpty()
+                    val json = JSONObject(body)
+                    val gatedVal = json.opt("gated")
+                    val isGated = gatedVal != null && gatedVal != false && gatedVal != JSONObject.NULL && gatedVal.toString() != "false"
 
-                val siblings = json.optJSONArray("siblings") ?: JSONArray()
-                val artifacts = mutableListOf<ModelFileArtifact>()
-                for (i in 0 until siblings.length()) {
-                    val fileObj = siblings.optJSONObject(i) ?: continue
-                    val rfilename = fileObj.optString("rfilename")
-                    if (!rfilename.endsWith(".gguf", ignoreCase = true)) continue
-                    val lfsObj = fileObj.optJSONObject("lfs")
-                    val sizeBytes = lfsObj?.optLong("size", 0L)?.takeIf { it > 0L }
-                        ?: fileObj.optLong("size", 0L)
-                    val lfsSha256 = lfsObj?.optString("oid")?.takeIf {
-                        it.length == 64 && it.all { ch -> ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F' }
-                    }?.lowercase(Locale.US)
-                    val quantTag = extractQuantTag(rfilename)
-                    val downloadUrl = "https://huggingface.co/$repoId/resolve/main/$rfilename"
-                    artifacts.add(
-                        ModelFileArtifact(
-                            repoId = repoId,
-                            rfilename = rfilename,
-                            sizeBytes = sizeBytes,
-                            quantTag = quantTag,
-                            downloadUrl = downloadUrl,
-                            sha256 = lfsSha256
+                    val siblings = json.optJSONArray("siblings") ?: JSONArray()
+                    val artifacts = mutableListOf<ModelFileArtifact>()
+                    for (i in 0 until siblings.length()) {
+                        val fileObj = siblings.optJSONObject(i) ?: continue
+                        val rfilename = fileObj.optString("rfilename")
+                        if (!rfilename.endsWith(".gguf", ignoreCase = true)) continue
+                        val lfsObj = fileObj.optJSONObject("lfs")
+                        val sizeBytes = lfsObj?.optLong("size", 0L)?.takeIf { it > 0L }
+                            ?: fileObj.optLong("size", 0L)
+                        val lfsSha256 = lfsObj?.optString("oid")?.takeIf {
+                            it.length == 64 && it.all { ch -> ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F' }
+                        }?.lowercase(Locale.US)
+                        val quantTag = extractQuantTag(rfilename)
+                        val downloadUrl = "https://huggingface.co/$repoId/resolve/main/$rfilename"
+                        artifacts.add(
+                            ModelFileArtifact(
+                                repoId = repoId,
+                                rfilename = rfilename,
+                                sizeBytes = sizeBytes,
+                                quantTag = quantTag,
+                                downloadUrl = downloadUrl,
+                                sha256 = lfsSha256
+                            )
+                        )
+                    }
+
+                    if (artifacts.isEmpty() && isGated && token.isNullOrBlank()) {
+                        diagnosticController?.record(
+                            module = DiagnosticSubsystem.MODEL_MANAGER,
+                            eventType = "repo_metadata_failed",
+                            severity = DiagnosticSeverity.WARNING,
+                            result = DiagnosticResult.FAIL,
+                            errorCode = DiagnosticErrorCode.PERMISSION_DENIED,
+                            operationContext = opCtx,
+                            durationMs = opCtx?.elapsedMs(),
+                            diagnosticDetails = mapOf("repo_id" to repoId, "gated" to "true")
+                        )
+                        throw HfAuthRequiredException("Repository $repoId is gated. Add a Hugging Face Access Token to view/download files.")
+                    }
+
+                    diagnosticController?.record(
+                        module = DiagnosticSubsystem.MODEL_MANAGER,
+                        eventType = "repo_metadata_retrieved",
+                        severity = DiagnosticSeverity.INFO,
+                        result = DiagnosticResult.PASS,
+                        operationContext = opCtx,
+                        durationMs = opCtx?.elapsedMs(),
+                        diagnosticDetails = mapOf(
+                            "repo_id" to repoId,
+                            "artifact_count" to artifacts.size.toString(),
+                            "gated" to isGated.toString()
                         )
                     )
+                    artifacts.sortedWith(
+                        compareBy<ModelFileArtifact> { quantSortRank(it.quantTag) }
+                            .thenBy { it.sizeBytes }
+                    )
                 }
-
-                if (artifacts.isEmpty() && isGated && token.isNullOrBlank()) {
-                    throw HfAuthRequiredException("Repository $repoId is gated. Add a Hugging Face Access Token to view/download files.")
-                }
-
-                artifacts.sortedWith(
-                    compareBy<ModelFileArtifact> { quantSortRank(it.quantTag) }
-                        .thenBy { it.sizeBytes }
+            } catch (e: HfAuthRequiredException) {
+                throw e
+            } catch (e: HfNetworkException) {
+                throw e
+            } catch (e: Exception) {
+                diagnosticController?.record(
+                    module = DiagnosticSubsystem.MODEL_MANAGER,
+                    eventType = "repo_metadata_failed",
+                    severity = DiagnosticSeverity.ERROR,
+                    result = DiagnosticResult.FAIL,
+                    errorCode = DiagnosticErrorCode.NETWORK_ERROR,
+                    operationContext = opCtx,
+                    durationMs = opCtx?.elapsedMs(),
+                    diagnosticDetails = mapOf("repo_id" to repoId, "reason" to (e.message ?: e.javaClass.simpleName))
                 )
+                throw e
             }
         }
 
@@ -562,6 +743,7 @@ class HuggingFaceModelRepository(private val context: Context) {
         expectedSha256: String? = null,
         modelId: String = repoId,
         modelDisplayName: String = rfilename,
+        operationContext: DiagnosticOperationContext? = null,
         onProgress: (DownloadProgressSample) -> Unit
     ) = withContext(Dispatchers.IO) {
         if (!isNetworkConnected()) {
@@ -656,6 +838,19 @@ class HuggingFaceModelRepository(private val context: Context) {
                     responseEtag = resp.header("ETag") ?: responseEtag
 
                     if (resp.code == 416 && existingBytes > 0L) {
+                        diagnosticController?.record(
+                            module = DiagnosticSubsystem.DOWNLOAD_MANAGER,
+                            eventType = "download_resumed",
+                            severity = DiagnosticSeverity.INFO,
+                            result = DiagnosticResult.RECOVERED,
+                            operationContext = operationContext,
+                            diagnosticDetails = mapOf(
+                                "file" to rfilename,
+                                "existing_bytes" to existingBytes.toString(),
+                                "range_mode" to "416_range_complete",
+                                "http_code" to "416"
+                            )
+                        )
                         val verification = ModelFileVerifier.verifyComplete(
                             file = partFile,
                             expectedSizeBytes = currentTotalBytes.takeIf { it > 0L },
@@ -663,6 +858,19 @@ class HuggingFaceModelRepository(private val context: Context) {
                             computeSha256 = !resolvedSha256.isNullOrBlank()
                         )
                         if (verification.isValid) {
+                            diagnosticController?.record(
+                                module = DiagnosticSubsystem.MODEL_MANAGER,
+                                eventType = "model_sha256_verified",
+                                severity = DiagnosticSeverity.INFO,
+                                result = DiagnosticResult.PASS,
+                                operationContext = operationContext,
+                                diagnosticDetails = mapOf(
+                                    "file" to rfilename,
+                                    "sha256_verified" to (!resolvedSha256.isNullOrBlank()).toString(),
+                                    "sha256_prefix" to (verification.actualSha256?.take(12) ?: ""),
+                                    "actual_bytes" to partFile.length().toString()
+                                )
+                            )
                             promoteVerifiedPartToFinal(partFile, finalFile, verification)
                             onProgress(
                                 DownloadProgressSample(
@@ -676,6 +884,18 @@ class HuggingFaceModelRepository(private val context: Context) {
                             )
                             return@withContext
                         } else {
+                            diagnosticController?.recordImmediate(
+                                module = DiagnosticSubsystem.MODEL_MANAGER,
+                                eventType = "model_verification_failed",
+                                severity = DiagnosticSeverity.ERROR,
+                                result = DiagnosticResult.FAIL,
+                                errorCode = DiagnosticErrorCode.VERIFICATION_FAILED,
+                                operationContext = operationContext,
+                                diagnosticDetails = mapOf(
+                                    "file" to rfilename,
+                                    "reason" to (verification.failureReason ?: "416 verification failed")
+                                )
+                            )
                             // Local partial range does not match a valid complete GGUF; reset & fail cleanly for retry
                             runCatching { FileOutputStream(partFile, false).use { it.channel.truncate(0L) } }
                             throw HfNetworkException(
@@ -694,6 +914,21 @@ class HuggingFaceModelRepository(private val context: Context) {
                     val isPartialAppend = resp.code == 206 && existingBytes > 0L &&
                         (contentRangeStart == null || contentRangeStart == existingBytes)
                     val startOffset = if (isPartialAppend) existingBytes else 0L
+                    if (existingBytes > 0L) {
+                        diagnosticController?.record(
+                            module = DiagnosticSubsystem.DOWNLOAD_MANAGER,
+                            eventType = "download_resumed",
+                            severity = DiagnosticSeverity.INFO,
+                            result = if (isPartialAppend) DiagnosticResult.RECOVERED else DiagnosticResult.WARNING,
+                            operationContext = operationContext,
+                            diagnosticDetails = mapOf(
+                                "file" to rfilename,
+                                "existing_bytes" to existingBytes.toString(),
+                                "range_mode" to if (isPartialAppend) "206_append" else "200_reset",
+                                "http_code" to resp.code.toString()
+                            )
+                        )
+                    }
                     val totalFromRange = parseContentRangeTotal(resp.header("Content-Range"))
                     val totalBytes = when {
                         totalFromRange != null && totalFromRange > 0L -> totalFromRange
@@ -809,6 +1044,20 @@ class HuggingFaceModelRepository(private val context: Context) {
                         computeSha256 = !resolvedSha256.isNullOrBlank()
                     )
                     if (!verification.isValid) {
+                        diagnosticController?.recordImmediate(
+                            module = DiagnosticSubsystem.MODEL_MANAGER,
+                            eventType = "model_verification_failed",
+                            severity = DiagnosticSeverity.ERROR,
+                            result = DiagnosticResult.FAIL,
+                            errorCode = DiagnosticErrorCode.VERIFICATION_FAILED,
+                            operationContext = operationContext,
+                            diagnosticDetails = mapOf(
+                                "file" to rfilename,
+                                "expected_bytes" to totalBytes.toString(),
+                                "actual_bytes" to partFile.length().toString(),
+                                "reason" to (verification.failureReason ?: "Downloaded GGUF failed integrity check")
+                            )
+                        )
                         DownloadCheckpointStore.writeCheckpoint(
                             partFile,
                             DownloadCheckpointManifest(
@@ -826,6 +1075,20 @@ class HuggingFaceModelRepository(private val context: Context) {
                         throw IOException(verification.failureReason ?: "Downloaded GGUF failed integrity check.")
                     }
 
+                    diagnosticController?.record(
+                        module = DiagnosticSubsystem.MODEL_MANAGER,
+                        eventType = "model_sha256_verified",
+                        severity = DiagnosticSeverity.INFO,
+                        result = DiagnosticResult.PASS,
+                        operationContext = operationContext,
+                        diagnosticDetails = mapOf(
+                            "file" to rfilename,
+                            "sha256_verified" to (!resolvedSha256.isNullOrBlank()).toString(),
+                            "sha256_prefix" to (verification.actualSha256?.take(12) ?: ""),
+                            "expected_bytes" to totalBytes.toString(),
+                            "actual_bytes" to partFile.length().toString()
+                        )
+                    )
                     promoteVerifiedPartToFinal(partFile, finalFile, verification)
 
                     onProgress(

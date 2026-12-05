@@ -104,6 +104,12 @@ class VulkanLlamaBackend : InferenceBackend {
             )
         }
 
+    @Volatile
+    var diagnosticController: com.quantchat.diagnostics.DiagnosticController? = null
+
+    @Volatile
+    var activeOperationContext: com.quantchat.diagnostics.DiagnosticOperationContext? = null
+
     private val _lifecycleState = MutableStateFlow<EngineLifecycleState>(
         EngineLifecycleState.Uninitialized
     )
@@ -136,6 +142,31 @@ class VulkanLlamaBackend : InferenceBackend {
             if (_lifecycleState.value is EngineLifecycleState.Uninitialized) {
                 _lifecycleState.value = EngineLifecycleState.Initialized(versionInfo, capabilities)
             }
+            val available = VulkanNativeBridge.isLibraryAvailable()
+            diagnosticController?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.GPU_VULKAN_BACKEND,
+                eventType = "gpu_backend_initialized",
+                severity = if (available) {
+                    com.quantchat.diagnostics.DiagnosticSeverity.INFO
+                } else {
+                    com.quantchat.diagnostics.DiagnosticSeverity.WARNING
+                },
+                result = if (available) {
+                    com.quantchat.diagnostics.DiagnosticResult.PASS
+                } else {
+                    com.quantchat.diagnostics.DiagnosticResult.NOT_AVAILABLE
+                },
+                errorCode = if (available) {
+                    com.quantchat.diagnostics.DiagnosticErrorCode.NONE
+                } else {
+                    com.quantchat.diagnostics.DiagnosticErrorCode.SUBSYSTEM_UNAVAILABLE
+                },
+                operationContext = activeOperationContext,
+                diagnosticDetails = mapOf(
+                    "native_library_loaded" to available.toString(),
+                    "reason" to (VulkanNativeBridge.lastLoadError() ?: "ok")
+                )
+            )
         }
     }
 
@@ -221,6 +252,8 @@ class VulkanLlamaBackend : InferenceBackend {
                     throw err
                 }
 
+                val opCtx = activeOperationContext
+                VulkanNativeBridge.setDiagnosticOperationId(opCtx?.operationId.orEmpty())
                 val handle = try {
                     VulkanNativeBridge.nativeLoadModelFd(
                         fd = pfd.fd,
@@ -239,6 +272,7 @@ class VulkanLlamaBackend : InferenceBackend {
                 } catch (t: Throwable) {
                     runCatching { pfd.close() }
                     MmapLifecycleRegistry.releaseMapping(lease)
+                    diagnosticController?.drainNativeAdapters(opCtx)
                     val err = EngineError.GpuBackendError(
                         t.localizedMessage ?: "Vulkan native load failed",
                         fallbackEligible = true,
@@ -250,11 +284,22 @@ class VulkanLlamaBackend : InferenceBackend {
                     runCatching { pfd.close() }
                 }
 
+                diagnosticController?.drainNativeAdapters(opCtx)
+
                 if (handle == 0L) {
                     MmapLifecycleRegistry.releaseMapping(lease)
                     val err = EngineError.GpuBackendError(
                         "ggml-vulkan failed to map ${model.displayName} (n_gpu_layers=${model.gpuLayers}).",
                         fallbackEligible = true
+                    )
+                    diagnosticController?.record(
+                        module = com.quantchat.diagnostics.DiagnosticSubsystem.GPU_VULKAN_BACKEND,
+                        eventType = "gpu_backend_load_failed",
+                        severity = com.quantchat.diagnostics.DiagnosticSeverity.ERROR,
+                        result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                        errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.GPU_BACKEND_FAILED,
+                        operationContext = opCtx,
+                        diagnosticDetails = mapOf("model" to model.displayName, "gpu_layers" to model.gpuLayers.toString())
                     )
                     _lifecycleState.value = EngineLifecycleState.Faulted(model.modelId, err)
                     throw err
@@ -281,6 +326,19 @@ class VulkanLlamaBackend : InferenceBackend {
                     modelDetails = details
                 )
                 _lifecycleState.value = ready
+                diagnosticController?.record(
+                    module = com.quantchat.diagnostics.DiagnosticSubsystem.GPU_VULKAN_BACKEND,
+                    eventType = "gpu_context_created",
+                    severity = com.quantchat.diagnostics.DiagnosticSeverity.INFO,
+                    result = com.quantchat.diagnostics.DiagnosticResult.PASS,
+                    operationContext = opCtx,
+                    diagnosticDetails = mapOf(
+                        "backend" to "VULKAN_GPU",
+                        "n_gpu_layers" to model.gpuLayers.toString(),
+                        "n_ctx" to model.contextSize.toString(),
+                        "mmap" to effectiveMmap.toString()
+                    )
+                )
                 Log.i(TAG, "Loaded Vulkan model ${model.displayName} ngl=${model.gpuLayers} n_ctx=${model.contextSize} mmap=$effectiveMmap")
                 ready
             }
@@ -334,6 +392,8 @@ class VulkanLlamaBackend : InferenceBackend {
                     val effectiveThreads = (request.threadsOverride ?: modelCfg.threads).coerceIn(1, 16)
                     val prevPriority = runCatching { Process.getThreadPriority(Process.myTid()) }.getOrNull()
                     applyLegalThreadPriority(request.threadPriority)
+                    val opCtx = activeOperationContext
+                    VulkanNativeBridge.setDiagnosticOperationId(opCtx?.operationId.orEmpty())
                     try {
                         val callback = VulkanTokenCallback { chunk ->
                             if (chunk.isNotEmpty()) {
@@ -376,6 +436,8 @@ class VulkanLlamaBackend : InferenceBackend {
                     }
                 }
 
+                diagnosticController?.drainNativeAdapters(activeOperationContext)
+
                 if (generatedCount < 0 && !stopRequested) {
                     throw EngineError.GpuBackendError(
                         "Vulkan decode failed with native code $generatedCount.",
@@ -411,12 +473,22 @@ class VulkanLlamaBackend : InferenceBackend {
             } catch (e: EngineError) {
                 throw e
             } catch (t: Throwable) {
+                diagnosticController?.record(
+                    module = com.quantchat.diagnostics.DiagnosticSubsystem.GPU_VULKAN_BACKEND,
+                    eventType = "gpu_inference_failed",
+                    severity = com.quantchat.diagnostics.DiagnosticSeverity.ERROR,
+                    result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                    errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.GPU_BACKEND_FAILED,
+                    operationContext = activeOperationContext,
+                    diagnosticDetails = mapOf("error" to (t.message ?: t::class.simpleName.orEmpty()))
+                )
                 throw EngineError.GpuBackendError(
                     t.localizedMessage ?: "Vulkan inference error",
                     fallbackEligible = true,
                     cause = t
                 )
             } finally {
+                diagnosticController?.drainNativeAdapters(activeOperationContext)
                 close()
             }
         }
@@ -670,6 +742,20 @@ class VulkanLlamaBackend : InferenceBackend {
         }
         activeMmapLease = null
         MmapLifecycleRegistry.releaseMapping(leaseToRelease)
+        if (handle != 0L || leaseToRelease != null) {
+            diagnosticController?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.GPU_VULKAN_BACKEND,
+                eventType = "gpu_resources_released",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.INFO,
+                result = com.quantchat.diagnostics.DiagnosticResult.PASS,
+                operationContext = activeOperationContext,
+                diagnosticDetails = mapOf(
+                    "backend" to "VULKAN_GPU",
+                    "released_handle" to (handle != 0L).toString(),
+                    "released_mmap_lease" to (leaseToRelease != null).toString()
+                )
+            )
+        }
         activeModelConfig = null
         activeModelDetails = null
         activeSessionId = null

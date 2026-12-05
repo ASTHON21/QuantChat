@@ -21,6 +21,8 @@
 #include <utility>
 #include <vector>
 
+#include "quantchat_native_diagnostics.h"
+
 #define LOG_TAG "QuantChatVulkanJNI"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
@@ -140,6 +142,7 @@ struct VulkanProbeOutcome {
     bool operator_self_test = false;
     std::string summary;
     std::string reason;
+    std::string heaps_summary;
 };
 
 VulkanProbeOutcome run_real_vulkan_probe() {
@@ -256,14 +259,21 @@ VulkanProbeOutcome run_real_vulkan_probe() {
     vkGetPhysicalDeviceMemoryProperties(chosen, &mem_props);
     uint64_t device_local_bytes = 0;
     uint64_t host_visible_bytes = 0;
+    std::ostringstream heaps_ss;
     for (uint32_t i = 0; i < mem_props.memoryHeapCount; ++i) {
         const auto& heap = mem_props.memoryHeaps[i];
-        if ((heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
+        const bool is_dev_local = (heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
+        const bool is_multi_inst = (heap.flags & VK_MEMORY_HEAP_MULTI_INSTANCE_BIT) != 0;
+        const uint64_t mb = heap.size / (1024ULL * 1024ULL);
+        if (i > 0) heaps_ss << ";";
+        heaps_ss << i << ":" << mb << ":" << (is_dev_local ? "1" : "0") << ":" << (is_multi_inst ? "1" : "0");
+        if (is_dev_local) {
             device_local_bytes += heap.size;
         } else {
             host_visible_bytes += heap.size;
         }
     }
+    out.heaps_summary = heaps_ss.str();
     out.device_local_mb = static_cast<int64_t>(device_local_bytes / (1024ULL * 1024ULL));
     out.host_visible_mb = static_cast<int64_t>(host_visible_bytes / (1024ULL * 1024ULL));
     if (out.host_visible_mb == 0) {
@@ -465,7 +475,22 @@ extern "C" {
 
 JNIEXPORT jstring JNICALL
 Java_com_quantchat_engine_vulkan_VulkanNativeBridge_nativeProbeVulkan(JNIEnv* env, jclass) {
+    const auto t0 = std::chrono::steady_clock::now();
     VulkanProbeOutcome out = run_real_vulkan_probe();
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0
+    ).count();
+
+    quantchat_diag::NativeDiagBuffer::instance().push(
+        "gpu_vulkan_backend",
+        "native_vulkan_probe",
+        out.status == "AVAILABLE" ? "INFO" : "WARNING",
+        out.status == "AVAILABLE" ? "PASS" : "NOT_AVAILABLE",
+        out.status == "AVAILABLE" ? "DIAG_OK" : "DIAG_GPU_BACKEND_FAILED",
+        elapsed_ms,
+        "device=" + sanitize_kv(out.device_name) + ";status=" + out.status
+    );
+
     std::ostringstream ss;
     ss << "status=" << out.status << "\n"
        << "deviceName=" << sanitize_kv(out.device_name) << "\n"
@@ -480,6 +505,7 @@ Java_com_quantchat_engine_vulkan_VulkanNativeBridge_nativeProbeVulkan(JNIEnv* en
        << "recommendedOffloadMb=" << out.recommended_offload_mb << "\n"
        << "bufferSelfTest=" << (out.buffer_self_test ? "true" : "false") << "\n"
        << "operatorSelfTest=" << (out.operator_self_test ? "true" : "false") << "\n"
+       << "heaps=" << sanitize_kv(out.heaps_summary) << "\n"
        << "summary=" << sanitize_kv(out.summary) << "\n"
        << "reason=" << sanitize_kv(out.reason) << "\n";
     return env->NewStringUTF(ss.str().c_str());
@@ -501,12 +527,73 @@ Java_com_quantchat_engine_vulkan_VulkanNativeBridge_nativeProbeNpuRuntime(JNIEnv
     auto qnn = try_dlopen("libQnnHtp.so");
     auto cdsp = try_dlopen("libcdsprpc.so");
 
+    quantchat_diag::NativeDiagBuffer::instance().push(
+        "gpu_vulkan_backend",
+        "native_npu_dlopen_probe",
+        (qnn.first && cdsp.first) ? "INFO" : "DEBUG",
+        (qnn.first && cdsp.first) ? "PASS" : "NOT_AVAILABLE",
+        (qnn.first && cdsp.first) ? "DIAG_OK" : "DIAG_NPU_BACKEND_FAILED",
+        -1,
+        std::string("qnn=") + (qnn.first ? "true" : "false") + ";cdsp=" + (cdsp.first ? "true" : "false")
+    );
+
     std::ostringstream ss;
     ss << "qnnHtpAccessible=" << (qnn.first ? "true" : "false") << "\n"
        << "cdspRpcAccessible=" << (cdsp.first ? "true" : "false") << "\n"
        << "qnnError=" << sanitize_kv(qnn.second) << "\n"
        << "cdspError=" << sanitize_kv(cdsp.second) << "\n";
     return env->NewStringUTF(ss.str().c_str());
+}
+
+JNIEXPORT void JNICALL
+Java_com_quantchat_engine_vulkan_VulkanNativeBridge_nativeSetDiagnosticOperationId(
+    JNIEnv* env,
+    jclass,
+    jstring operation_id_jstr
+) {
+    std::string op_id = jstring_to_std(env, operation_id_jstr);
+    quantchat_diag::NativeDiagBuffer::instance().set_operation_id(op_id);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_quantchat_engine_vulkan_VulkanNativeBridge_nativeDrainDiagnosticEvents(
+    JNIEnv* env,
+    jclass
+) {
+    std::string payload = quantchat_diag::NativeDiagBuffer::instance().drain_formatted_lines();
+    return env->NewStringUTF(payload.c_str());
+}
+
+JNIEXPORT jint JNICALL
+Java_com_quantchat_engine_vulkan_VulkanNativeBridge_nativeGetDiagnosticDroppedCount(
+    JNIEnv*,
+    jclass
+) {
+    return static_cast<jint>(quantchat_diag::NativeDiagBuffer::instance().dropped_count());
+}
+
+JNIEXPORT void JNICALL
+Java_com_quantchat_engine_vulkan_VulkanNativeBridge_nativeConfigureNativeLogging(
+    JNIEnv* env,
+    jclass,
+    jstring log_dir_jstr,
+    jlong max_bytes_per_file,
+    jint max_files
+) {
+    std::string log_dir = jstring_to_std(env, log_dir_jstr);
+    quantchat_diag::NativeDiagBuffer::instance().configure_file_logging(
+        log_dir,
+        static_cast<int64_t>(max_bytes_per_file),
+        static_cast<int32_t>(max_files)
+    );
+}
+
+JNIEXPORT void JNICALL
+Java_com_quantchat_engine_vulkan_VulkanNativeBridge_nativeShutdownNativeLogging(
+    JNIEnv*,
+    jclass
+) {
+    quantchat_diag::NativeDiagBuffer::instance().shutdown_file_logging();
 }
 
 JNIEXPORT jlong JNICALL
@@ -521,6 +608,7 @@ Java_com_quantchat_engine_vulkan_VulkanNativeBridge_nativeLoadModelFd(
     jboolean use_mmap,
     jboolean use_mlock
 ) {
+    const auto load_t0 = std::chrono::steady_clock::now();
     ensure_llama_backend_initialized();
     std::string fd_path = "/proc/self/fd/" + std::to_string(fd);
 
@@ -533,7 +621,19 @@ Java_com_quantchat_engine_vulkan_VulkanNativeBridge_nativeLoadModelFd(
 
     llama_model* model = llama_model_load_from_file(fd_path.c_str(), mparams);
     if (model == nullptr) {
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - load_t0
+        ).count();
         LOGE("llama_model_load_from_file failed for fd=%d ngl=%d", fd, n_gpu_layers);
+        quantchat_diag::NativeDiagBuffer::instance().push(
+            "gpu_vulkan_backend",
+            "native_model_load_failed",
+            "ERROR",
+            "FAIL",
+            "DIAG_GPU_BACKEND_FAILED",
+            elapsed_ms,
+            "stage=llama_model_load_from_file;ngl=" + std::to_string(mparams.n_gpu_layers)
+        );
         return 0L;
     }
 
@@ -545,7 +645,19 @@ Java_com_quantchat_engine_vulkan_VulkanNativeBridge_nativeLoadModelFd(
 
     llama_context* ctx = llama_init_from_model(model, cparams);
     if (ctx == nullptr) {
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - load_t0
+        ).count();
         LOGE("llama_init_from_model failed for fd=%d n_ctx=%d", fd, n_ctx);
+        quantchat_diag::NativeDiagBuffer::instance().push(
+            "gpu_vulkan_backend",
+            "native_backend_init_failed",
+            "ERROR",
+            "FAIL",
+            "DIAG_GPU_BACKEND_FAILED",
+            elapsed_ms,
+            "stage=llama_init_from_model;n_ctx=" + std::to_string(cparams.n_ctx)
+        );
         llama_model_free(model);
         return 0L;
     }
@@ -559,6 +671,18 @@ Java_com_quantchat_engine_vulkan_VulkanNativeBridge_nativeLoadModelFd(
     handle->n_threads = static_cast<int32_t>(cparams.n_threads);
     handle->n_gpu_layers = static_cast<int32_t>(mparams.n_gpu_layers);
 
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - load_t0
+    ).count();
+    quantchat_diag::NativeDiagBuffer::instance().push(
+        "gpu_vulkan_backend",
+        "native_model_loaded",
+        "INFO",
+        "PASS",
+        "DIAG_OK",
+        elapsed_ms,
+        "n_ctx=" + std::to_string(handle->n_ctx) + ";ngl=" + std::to_string(handle->n_gpu_layers)
+    );
     LOGI("Loaded Vulkan llama.cpp handle=%p n_ctx=%d ngl=%d", handle, handle->n_ctx, handle->n_gpu_layers);
     return reinterpret_cast<jlong>(handle);
 }
@@ -716,8 +840,20 @@ Java_com_quantchat_engine_vulkan_VulkanNativeBridge_nativeLaunchCompletion(
     jfloat repeat_penalty,
     jobject callback_obj
 ) {
+    const auto infer_t0 = std::chrono::steady_clock::now();
     auto* handle = reinterpret_cast<VulkanContextHandle*>(handle_ptr);
-    if (handle == nullptr || handle->ctx == nullptr || handle->vocab == nullptr) return -1;
+    if (handle == nullptr || handle->ctx == nullptr || handle->vocab == nullptr) {
+        quantchat_diag::NativeDiagBuffer::instance().push(
+            "gpu_vulkan_backend",
+            "native_jni_invalid_handle",
+            "ERROR",
+            "FAIL",
+            "DIAG_JNI_BRIDGE_ERROR",
+            -1,
+            "stage=launch_completion"
+        );
+        return -1;
+    }
 
     std::lock_guard<std::mutex> lock(handle->op_mutex);
     handle->stop_requested.store(false);
@@ -750,17 +886,46 @@ Java_com_quantchat_engine_vulkan_VulkanNativeBridge_nativeLaunchCompletion(
             true
         );
     }
-    if (n_prompt <= 0) return -2;
+    if (n_prompt <= 0) {
+        quantchat_diag::NativeDiagBuffer::instance().push(
+            "gpu_vulkan_backend",
+            "native_tokenize_failed",
+            "ERROR",
+            "FAIL",
+            "DIAG_GENERATION_FAILED",
+            -1,
+            "prompt_bytes=" + std::to_string(prompt.size())
+        );
+        return -2;
+    }
     prompt_tokens.resize(static_cast<size_t>(n_prompt));
 
     if (n_prompt >= handle->n_ctx) {
         LOGW("Prompt tokens (%d) >= n_ctx (%d)", n_prompt, handle->n_ctx);
+        quantchat_diag::NativeDiagBuffer::instance().push(
+            "gpu_vulkan_backend",
+            "native_context_overflow",
+            "WARNING",
+            "FAIL",
+            "DIAG_CONTEXT_OVERFLOW",
+            -1,
+            "prompt_tokens=" + std::to_string(n_prompt) + ";n_ctx=" + std::to_string(handle->n_ctx)
+        );
         return -3;
     }
 
     llama_batch_ext* batch = llama_batch_ext_init(handle->ctx);
     if (batch == nullptr) {
         LOGE("Vulkan llama_batch_ext_init failed");
+        quantchat_diag::NativeDiagBuffer::instance().push(
+            "gpu_vulkan_backend",
+            "native_batch_alloc_failed",
+            "ERROR",
+            "FAIL",
+            "DIAG_INSUFFICIENT_MEMORY",
+            -1,
+            "stage=llama_batch_ext_init"
+        );
         return -4;
     }
 
@@ -791,6 +956,15 @@ Java_com_quantchat_engine_vulkan_VulkanNativeBridge_nativeLaunchCompletion(
         }
         if (llama_process(handle->ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
             LOGE("Vulkan llama_process failed during prompt prefill");
+            quantchat_diag::NativeDiagBuffer::instance().push(
+                "gpu_vulkan_backend",
+                "native_prefill_failed",
+                "ERROR",
+                "FAIL",
+                "DIAG_NATIVE_RUNTIME_FAULT",
+                -1,
+                "n_past=" + std::to_string(n_past) + ";chunk_len=" + std::to_string(chunk_len)
+            );
             llama_batch_ext_free(batch);
             return -4;
         }
@@ -858,6 +1032,15 @@ Java_com_quantchat_engine_vulkan_VulkanNativeBridge_nativeLaunchCompletion(
         llama_batch_ext_set_output_logits(batch, idx, true);
         if (llama_process(handle->ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
             LOGE("Vulkan llama_process failed at decode step %d", step);
+            quantchat_diag::NativeDiagBuffer::instance().push(
+                "gpu_vulkan_backend",
+                "native_decode_failed",
+                "ERROR",
+                "FAIL",
+                "DIAG_NATIVE_RUNTIME_FAULT",
+                -1,
+                "step=" + std::to_string(step) + ";generated=" + std::to_string(generated)
+            );
             llama_sampler_free(sampler);
             llama_batch_ext_free(batch);
             return -5;
@@ -868,6 +1051,18 @@ Java_com_quantchat_engine_vulkan_VulkanNativeBridge_nativeLaunchCompletion(
     handle->last_kv_token_count = n_past;
     llama_sampler_free(sampler);
     llama_batch_ext_free(batch);
+    const auto infer_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - infer_t0
+    ).count();
+    quantchat_diag::NativeDiagBuffer::instance().push(
+        "gpu_vulkan_backend",
+        "native_inference_finished",
+        "INFO",
+        handle->stop_requested.load() ? "RECOVERED" : "PASS",
+        handle->stop_requested.load() ? "DIAG_OPERATION_CANCELLED" : "DIAG_OK",
+        infer_ms,
+        "prompt_tokens=" + std::to_string(n_prompt) + ";generated_tokens=" + std::to_string(generated)
+    );
     return generated;
 }
 
@@ -897,6 +1092,15 @@ Java_com_quantchat_engine_vulkan_VulkanNativeBridge_nativeSaveSessionTokens(
     std::lock_guard<std::mutex> lock(handle->op_mutex);
     std::string path = jstring_to_std(env, path_jstr);
     if (!llama_state_save_file(handle->ctx, path.c_str(), nullptr, 0)) {
+        quantchat_diag::NativeDiagBuffer::instance().push(
+            "session_manager",
+            "native_session_save_failed",
+            "WARNING",
+            "FAIL",
+            "DIAG_SESSION_CORRUPTED",
+            -1,
+            "backend=vulkan"
+        );
         return -1;
     }
     return query_kv_token_count_compat(handle->ctx, handle->last_kv_token_count, 0);
@@ -916,7 +1120,18 @@ Java_com_quantchat_engine_vulkan_VulkanNativeBridge_nativeLoadSession(
     std::vector<llama_token> dummy(static_cast<size_t>(handle->n_ctx));
     size_t count_out = 0;
     bool ok = llama_state_load_file(handle->ctx, path.c_str(), dummy.data(), dummy.size(), &count_out);
-    if (!ok) return -1;
+    if (!ok) {
+        quantchat_diag::NativeDiagBuffer::instance().push(
+            "session_manager",
+            "native_session_load_failed",
+            "WARNING",
+            "FAIL",
+            "DIAG_SESSION_CORRUPTED",
+            -1,
+            "backend=vulkan"
+        );
+        return -1;
+    }
     handle->last_kv_token_count = static_cast<int32_t>(count_out);
     return static_cast<jint>(count_out);
 }

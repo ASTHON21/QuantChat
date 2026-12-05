@@ -80,7 +80,9 @@ data class DeviceHardwareProfile(
     val liveMetrics: LiveDeviceMetrics,
     val vulkanCapabilities: VulkanProbeResult? = null,
     val npuCapabilities: NpuProbeResult? = null,
-    val openClStatusNote: String = "OpenCL deferred to Phase 2 compatibility track"
+    val openClStatusNote: String = "OpenCL deferred to Phase 2 compatibility track",
+    val androidVersion: String = Build.VERSION.RELEASE ?: "unknown",
+    val androidSdkInt: Int = Build.VERSION.SDK_INT
 ) {
     val deviceTopologySignature: String
         get() = "$socName|${cpuClusters.totalCores}|${cpuClusters.primeCores}-${cpuClusters.performanceCores}-${cpuClusters.efficiencyCores}"
@@ -111,6 +113,12 @@ class HardwareCapabilityManager(
     private var lastPolledPlatformThermal: ThermalSeverity = readPlatformThermalStatusRaw()
     private var activeThermalOverride: ThermalSeverity? = null
 
+    @Volatile
+    var diagnosticController: com.quantchat.diagnostics.DiagnosticController? = null
+
+    @Volatile
+    var activeOperationContext: com.quantchat.diagnostics.DiagnosticOperationContext? = null
+
     private val _thermalSeverityFlow = MutableStateFlow(readCurrentThermalStatus())
     val thermalSeverityFlow: StateFlow<ThermalSeverity> = _thermalSeverityFlow.asStateFlow()
 
@@ -133,6 +141,41 @@ class HardwareCapabilityManager(
         }
         _thermalSeverityFlow.value = initialThermal
         publishDeviceCapabilities(readMemoryAndThermalRaw(overrideThermal = initialThermal))
+        val ctrl = diagnosticController
+        if (ctrl != null) {
+            if (initialThermal == ThermalSeverity.UNAVAILABLE) {
+                ctrl.record(
+                    module = com.quantchat.diagnostics.DiagnosticSubsystem.THERMAL_MANAGER,
+                    eventType = "thermal_monitoring_started",
+                    severity = com.quantchat.diagnostics.DiagnosticSeverity.WARNING,
+                    result = com.quantchat.diagnostics.DiagnosticResult.NOT_AVAILABLE,
+                    errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.SUBSYSTEM_UNAVAILABLE,
+                    operationContext = activeOperationContext,
+                    diagnosticDetails = mapOf(
+                        "thermal_severity" to initialThermal.name,
+                        "reason" to "Thermal API unavailable on device/OS; not assumed NOMINAL"
+                    )
+                )
+            } else {
+                ctrl.record(
+                    module = com.quantchat.diagnostics.DiagnosticSubsystem.THERMAL_MANAGER,
+                    eventType = "thermal_monitoring_started",
+                    severity = com.quantchat.diagnostics.DiagnosticSeverity.INFO,
+                    result = com.quantchat.diagnostics.DiagnosticResult.PASS,
+                    operationContext = activeOperationContext,
+                    diagnosticDetails = mapOf(
+                        "thermal_severity" to initialThermal.name,
+                        "status_code" to initialThermal.statusCode.toString()
+                    )
+                )
+                ctrl.metrics?.recordGauge(
+                    metricId = com.quantchat.diagnostics.DiagnosticMetricId.THERMAL_STATUS_CODE,
+                    value = initialThermal.statusCode.toDouble(),
+                    operationId = activeOperationContext?.operationId,
+                    tags = mapOf("severity" to initialThermal.name)
+                )
+            }
+        }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
         synchronized(thermalListenerLock) {
             if (registeredThermalListener != null) return
@@ -168,6 +211,7 @@ class HardwareCapabilityManager(
     }
 
     fun onPlatformThermalStatusChanged(powerManagerStatus: Int): ThermalSeverity {
+        val prevThermal = _thermalSeverityFlow.value
         val mapped = mapPowerThermalStatus(powerManagerStatus)
         synchronized(thermalStateLock) {
             activeThermalOverride = mapped
@@ -175,6 +219,63 @@ class HardwareCapabilityManager(
         }
         _thermalSeverityFlow.value = mapped
         publishDeviceCapabilities(readMemoryAndThermalRaw(overrideThermal = mapped))
+        val ctrl = diagnosticController
+        if (ctrl != null && (prevThermal != mapped || mapped != ThermalSeverity.NOMINAL)) {
+            val sev = when (mapped) {
+                ThermalSeverity.CRITICAL -> com.quantchat.diagnostics.DiagnosticSeverity.CRITICAL
+                ThermalSeverity.SEVERE, ThermalSeverity.MODERATE, ThermalSeverity.UNAVAILABLE ->
+                    com.quantchat.diagnostics.DiagnosticSeverity.WARNING
+                else -> com.quantchat.diagnostics.DiagnosticSeverity.INFO
+            }
+            val res = when (mapped) {
+                ThermalSeverity.CRITICAL -> com.quantchat.diagnostics.DiagnosticResult.FAIL
+                ThermalSeverity.UNAVAILABLE -> com.quantchat.diagnostics.DiagnosticResult.NOT_AVAILABLE
+                ThermalSeverity.SEVERE, ThermalSeverity.MODERATE -> com.quantchat.diagnostics.DiagnosticResult.WARNING
+                else -> com.quantchat.diagnostics.DiagnosticResult.PASS
+            }
+            val err = when (mapped) {
+                ThermalSeverity.CRITICAL -> com.quantchat.diagnostics.DiagnosticErrorCode.THERMAL_SHUTDOWN
+                ThermalSeverity.SEVERE, ThermalSeverity.MODERATE -> com.quantchat.diagnostics.DiagnosticErrorCode.THERMAL_THROTTLED
+                ThermalSeverity.UNAVAILABLE -> com.quantchat.diagnostics.DiagnosticErrorCode.SUBSYSTEM_UNAVAILABLE
+                else -> com.quantchat.diagnostics.DiagnosticErrorCode.NONE
+            }
+            val opCtx = activeOperationContext
+            val details = mapOf(
+                "previous_severity" to prevThermal.name,
+                "new_severity" to mapped.name,
+                "status_code" to mapped.statusCode.toString(),
+                "recommended_action" to mapped.recommendedBehaviorSummary
+            )
+            if (mapped == ThermalSeverity.CRITICAL) {
+                ctrl.recordImmediate(
+                    module = com.quantchat.diagnostics.DiagnosticSubsystem.THERMAL_MANAGER,
+                    eventType = "thermal_status_changed",
+                    severity = sev,
+                    result = res,
+                    errorCode = err,
+                    operationContext = opCtx,
+                    diagnosticDetails = details
+                )
+            } else {
+                ctrl.record(
+                    module = com.quantchat.diagnostics.DiagnosticSubsystem.THERMAL_MANAGER,
+                    eventType = "thermal_status_changed",
+                    severity = sev,
+                    result = res,
+                    errorCode = err,
+                    operationContext = opCtx,
+                    diagnosticDetails = details
+                )
+            }
+            if (mapped != ThermalSeverity.UNAVAILABLE) {
+                ctrl.metrics?.recordGauge(
+                    metricId = com.quantchat.diagnostics.DiagnosticMetricId.THERMAL_STATUS_CODE,
+                    value = mapped.statusCode.toDouble(),
+                    operationId = opCtx?.operationId,
+                    tags = mapOf("severity" to mapped.name)
+                )
+            }
+        }
         return mapped
     }
 
@@ -245,6 +346,29 @@ class HardwareCapabilityManager(
                 }
             }
 
+            diagnosticController?.let { ctrl ->
+                ctrl.record(
+                    module = com.quantchat.diagnostics.DiagnosticSubsystem.CPU_MANAGER,
+                    eventType = "cpu_topology_probed",
+                    severity = com.quantchat.diagnostics.DiagnosticSeverity.INFO,
+                    result = if (clusters.sysfsRestricted) {
+                        com.quantchat.diagnostics.DiagnosticResult.WARNING
+                    } else {
+                        com.quantchat.diagnostics.DiagnosticResult.PASS
+                    },
+                    operationContext = activeOperationContext,
+                    diagnosticDetails = mapOf(
+                        "total_cores" to clusters.totalCores.toString(),
+                        "online_cores" to clusters.onlineCores.toString(),
+                        "topology" to clusters.topologyLabel,
+                        "sysfs_restricted" to clusters.sysfsRestricted.toString(),
+                        "simd_features" to cpuFlags.sorted().joinToString(",").ifEmpty { "none" },
+                        "affinity_control_supported" to "false",
+                        "frequency_control_supported" to "false"
+                    )
+                )
+            }
+
             DeviceHardwareProfile(
                 deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
                 socName = soc,
@@ -259,7 +383,9 @@ class HardwareCapabilityManager(
                 gpuStatusSummary = gpuSummary,
                 liveMetrics = metrics,
                 vulkanCapabilities = vulkanProbe,
-                npuCapabilities = npuProbe
+                npuCapabilities = npuProbe,
+                androidVersion = Build.VERSION.RELEASE ?: "unknown",
+                androidSdkInt = Build.VERSION.SDK_INT
             )
         }
 

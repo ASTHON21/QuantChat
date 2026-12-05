@@ -102,6 +102,12 @@ class LlamaCppBackend(
             )
         }
 
+    @Volatile
+    var diagnosticController: com.quantchat.diagnostics.DiagnosticController? = null
+
+    @Volatile
+    var activeOperationContext: com.quantchat.diagnostics.DiagnosticOperationContext? = null
+
     private val _lifecycleState = MutableStateFlow<EngineLifecycleState>(
         EngineLifecycleState.Uninitialized
     )
@@ -137,6 +143,14 @@ class LlamaCppBackend(
             if (_lifecycleState.value is EngineLifecycleState.Uninitialized) {
                 _lifecycleState.value = EngineLifecycleState.Initialized(versionInfo, capabilities)
             }
+            diagnosticController?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+                eventType = "cpu_engine_initialized",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.INFO,
+                result = com.quantchat.diagnostics.DiagnosticResult.PASS,
+                operationContext = activeOperationContext,
+                diagnosticDetails = mapOf("backend_id" to versionInfo.backendId, "mmap_enabled" to config.enableMmap.toString())
+            )
         }
     }
 
@@ -226,12 +240,40 @@ class LlamaCppBackend(
                     MmapLifecycleRegistry.releaseMapping(lease)
                     _lifecycleState.value = EngineLifecycleState.Initialized(versionInfo, capabilities)
                     throw e
+                } catch (oom: OutOfMemoryError) {
+                    runCatching { ParcelFileDescriptor.adoptFd(fd).close() }
+                    MmapLifecycleRegistry.releaseMapping(lease)
+                    val err = EngineError.InsufficientMemory(
+                        requiredMb = (diskFile.length() / (1024L * 1024L)).coerceAtLeast(1L),
+                        availableMb = 0L,
+                        reason = "OutOfMemoryError loading ${model.displayName}: ${oom.message ?: "heap/native exhausted"}"
+                    )
+                    diagnosticController?.recordImmediate(
+                        module = com.quantchat.diagnostics.DiagnosticSubsystem.MEMORY_MANAGER,
+                        eventType = "memory_allocation_failed",
+                        severity = com.quantchat.diagnostics.DiagnosticSeverity.CRITICAL,
+                        result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                        errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.INSUFFICIENT_MEMORY,
+                        operationContext = activeOperationContext,
+                        diagnosticDetails = mapOf("model" to model.displayName, "error" to "OutOfMemoryError")
+                    )
+                    _lifecycleState.value = EngineLifecycleState.Faulted(model.modelId, err)
+                    throw err
                 } catch (e: Exception) {
                     runCatching { ParcelFileDescriptor.adoptFd(fd).close() }
                     MmapLifecycleRegistry.releaseMapping(lease)
                     val err = EngineError.BackendInitFailed(
                         e.localizedMessage ?: "Native llama.cpp startEngine threw an error.",
                         e
+                    )
+                    diagnosticController?.record(
+                        module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+                        eventType = "native_cpu_backend_init_exception",
+                        severity = com.quantchat.diagnostics.DiagnosticSeverity.ERROR,
+                        result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                        errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.NATIVE_RUNTIME_FAULT,
+                        operationContext = activeOperationContext,
+                        diagnosticDetails = mapOf("model" to model.displayName, "error" to (e.message ?: "exception"))
                     )
                     _lifecycleState.value = EngineLifecycleState.Faulted(model.modelId, err)
                     throw err
@@ -242,6 +284,15 @@ class LlamaCppBackend(
                     MmapLifecycleRegistry.releaseMapping(lease)
                     val err = EngineError.BackendInitFailed(
                         "Native llama.cpp failed to initialize ${model.displayName}. Verify available RAM and 64-bit ABI support."
+                    )
+                    diagnosticController?.record(
+                        module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+                        eventType = "native_cpu_model_load_failed",
+                        severity = com.quantchat.diagnostics.DiagnosticSeverity.ERROR,
+                        result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                        errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.NATIVE_RUNTIME_FAULT,
+                        operationContext = activeOperationContext,
+                        diagnosticDetails = mapOf("model" to model.displayName, "n_ctx" to model.contextSize.toString())
                     )
                     _lifecycleState.value = EngineLifecycleState.Faulted(model.modelId, err)
                     throw err
@@ -272,6 +323,19 @@ class LlamaCppBackend(
                     modelDetails = details
                 )
                 _lifecycleState.value = ready
+                diagnosticController?.record(
+                    module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+                    eventType = "context_created",
+                    severity = com.quantchat.diagnostics.DiagnosticSeverity.INFO,
+                    result = com.quantchat.diagnostics.DiagnosticResult.PASS,
+                    operationContext = activeOperationContext,
+                    diagnosticDetails = mapOf(
+                        "backend" to "CPU",
+                        "context_id" to ctxId.toString(),
+                        "n_ctx" to model.contextSize.toString(),
+                        "mmap" to effectiveMmap.toString()
+                    )
+                )
                 Log.d(TAG, "Loaded ${model.displayName} ctx=$ctxId n_ctx=${model.contextSize} T=${model.threads} mmap=$effectiveMmap")
                 ready
             }
@@ -406,6 +470,15 @@ class LlamaCppBackend(
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Local inference failed", e)
+                diagnosticController?.record(
+                    module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+                    eventType = "native_cpu_inference_failed",
+                    severity = com.quantchat.diagnostics.DiagnosticSeverity.ERROR,
+                    result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                    errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.GENERATION_FAILED,
+                    operationContext = activeOperationContext,
+                    diagnosticDetails = mapOf("error" to (e.message ?: e::class.simpleName.orEmpty()))
+                )
                 throw EngineError.GenerationFailed(e.localizedMessage ?: "Inference failed", e)
             } finally {
                 activeTokenSink = null
@@ -580,6 +653,15 @@ class LlamaCppBackend(
             runCatching {
                 llama.detokenize(ctxId, tokens.toList()).firstOrNull().orEmpty()
             }.getOrElse { e ->
+                diagnosticController?.record(
+                    module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+                    eventType = "detokenization_failed",
+                    severity = com.quantchat.diagnostics.DiagnosticSeverity.ERROR,
+                    result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                    errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.GENERATION_FAILED,
+                    operationContext = activeOperationContext,
+                    diagnosticDetails = mapOf("error" to (e.message ?: "detokenize exception"))
+                )
                 if (e is EngineError) throw e
                 throw EngineError.GenerationFailed("detokenize failed", e)
             }
@@ -748,6 +830,20 @@ class LlamaCppBackend(
         }
         // Release tracked mmap lease & shared FileLock before completing unload
         MmapLifecycleRegistry.releaseMapping(leaseToRelease)
+        if (ctxId != null || leaseToRelease != null) {
+            diagnosticController?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.INFERENCE_ENGINE,
+                eventType = "resources_released",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.INFO,
+                result = com.quantchat.diagnostics.DiagnosticResult.PASS,
+                operationContext = activeOperationContext,
+                diagnosticDetails = mapOf(
+                    "backend" to "CPU",
+                    "released_ctx" to (ctxId != null).toString(),
+                    "released_mmap_lease" to (leaseToRelease != null).toString()
+                )
+            )
+        }
         _lifecycleState.value = EngineLifecycleState.Initialized(versionInfo, capabilities)
     }
 

@@ -1,5 +1,33 @@
 # Changelog
 
+## v2.15.3.1 (Build 20) - 2026-12-01
+
+### UI=2 · Core=15 · Diagnostics=3 · Security=1 — P8-C Application-Wide Automated Diagnostics Integration
+- **Full Subsystem Automated Diagnostics (`Diagnostics = 3`)**: Integrated centralized event recording, `operation_id` correlation, and hardware/runtime metrics across CPU Manager, GPU/Vulkan Failover & Backend, Memory Manager, Thermal Manager, Inference Engine, Session Manager, Model Manager, Download Manager, Local HTTP API (`LocalOpenAiServer` / `LocalOpenAiRouter`), Android Lifecycle (`QuantChatApplication`, FGS services, `ForegroundServiceLauncher`, `ModelMaintenanceWorker`), and the Multi-Agent `workflow_id` contract (`AgentDiagnosticTracker`).
+- **Immediate Persistence, Host Ordering Fix & Failover Telemetry**: Added `DiagnosticController.recordImmediate` (`SqliteDiagnosticStorage.insertEventsBlocking`) for high-risk `OutOfMemoryError`, CRITICAL thermal shutdowns, verification failures, FGS timeouts/blocks, and unclean process restart markers; tracked `PEAK_MEMORY_MB` and explicit `actual_backend` per inference; fixed `QuantRuntimeHost` property initialization order so `QuantDiagnosticCoordinator` never reads uninitialized state flows at construction time.
+- **Strict Honesty & Privacy Alignment**: Explicitly kept CPU affinity/clock scaling (`false`), Thermal API `UNAVAILABLE` vs `NOMINAL`, Model Rollback (`Not implemented`), and `AGENT_MANAGER` (`NOT_AVAILABLE`) honest, stripped tokens/keys/private chat content from all payloads, and clearly scoped JVM/Robolectric tests separately from unexecuted C++ NDK/physical device paths.
+
+## v2.15.2.1 (Build 19) - 2026-12-01
+
+### UI=2 · Core=15 · Diagnostics=2 · Security=1 — P8-B Structured Logging, SQLite Persistence & Metrics Collection
+- **SQLite Diagnostic Storage (`Diagnostics = 2`, `:engine-core`)**: Implemented `SqliteDiagnosticStorage` with `v1 -> v2` schema migration, indexed `diagnostic_events`, `diagnostic_metrics`, `diagnostic_counters`, and `diagnostic_schema_meta` tables, time/module/severity/`operation_id`/pagination queries, bounded retention cleanup (`maxAgeMs`, `maxEvents`, `maxMetrics`, `maxDatabaseBytes` + WAL checkpoint/VACUUM), and automatic corrupted database recovery.
+- **Non-Blocking Native & Engine Logging (`:engine-vulkan` / `:engine-core`)**: Added background-thread rotating C++ log writer (`quantchat_cpp_*.log`) and Kotlin `NativeLogFileManager` (`quantchat_native_*.log`), capturing JNI failures, model load/alloc errors, backend init failures, and prefill/decode faults with timestamps & `operation_id` without blocking token streaming.
+- **Metrics, Privacy & Diagnostic Bundle Export**: Implemented `DefaultMetricsCollector` + `CpuUtilizationSampler` covering real numeric gauges, counters, latencies, and snapshots across all 11 canonical metrics (`DiagnosticMetricId`) without fabricated numbers; added `DiagnosticPrivacyFilter` redacting tokens, keys, passwords, and private chat/prompt text across SQLite, native logs, and `DiagnosticBundleExporter` (JSON + optional ZIP).
+
+## v2.15.1.1 (Build 18) - 2026-11-30
+
+### UI=2 · Core=15 · Diagnostics=1 · Security=1 — P8-A Diagnostic System Foundation & Architecture
+- **Diagnostics Architecture (`Diagnostics = 1`, `:engine-core`)**: Added backend-independent diagnostic contracts and event model (`DiagnosticController`, `DefaultDiagnosticController`, `DiagnosticRegistry`, `DefaultDiagnosticRegistry`, `DiagnosticModule`, `DiagnosticEvent`, `DiagnosticHealth`, `DiagnosticResult`, `DiagnosticErrorCode`, `DiagnosticCapabilities`, `DiagnosticOperationContext`, and `NativeDiagnosticAdapter`) with non-blocking async `Channel` dispatch and `operation_id` correlation.
+- **Native JNI Adapter (`:engine-vulkan`)**: Added bounded thread-safe C++17 `NativeDiagBuffer` (`quantchat_native_diagnostics.h`), JNI drain/correlation methods on `VulkanNativeBridge`, and `VulkanNativeDiagnosticAdapter`.
+- **11-Subsystem Registration (`:app`)**: Added `QuantDiagnosticCoordinator` on `QuantRuntimeHost` registering all 11 canonical subsystems (`CPU_MANAGER` through `AGENT_MANAGER`), strictly reporting real initialization/availability states without falsely marking registered modules healthy (`AGENT_MANAGER` honestly reports `NOT_AVAILABLE`), plus `docs/DIAGNOSTICS_ARCHITECTURE_P8A.md`.
+
+## v2.15.0.1 (Build 17) - 2026-11-29
+
+### UI=2 · Core=15 · Diagnostics=0 · Security=1 — M3 Dual-Audience Redesign & 4-Axis Governance
+- **UI/UX Iteration (`UI = 2`)**: Redesigned QuantChat into a 3-tab Dual-Audience Material Design 3 architecture (`Chats | Models | Console` via `NavigationBar` / adaptive `NavigationRail`), system-following high-contrast Dark/Light themes (`AppThemeMode` in DataStore), expressive `16–24dp` rounded cards, inline chat telemetry bar with spring-animated hardware/API drawer, and focused Quick Chat Settings bottom sheet, modularizing all UI files under 500 lines.
+- **Security Axis (`Security = 1`)**: Formalized Phase 4 transport and API hardening (`127.0.0.1` loopback default, opt-in LAN `0.0.0.0` confirmation & Wi-Fi preflight, constant-time Bearer token auth & rotation, `network_security_config.xml`, sanitized Access Logs) under the dedicated 4th Security version digit.
+- **Engineering Governance & CI Validation**: Established `PROJECT_PRINCIPLES.md` (4-axis versioning, GitHub push hygiene checklist, and radical honesty disclosure), added 4-axis breakdown cards to `AppVersionSheet`, and enforced 4-segment version & changelog validation in GitHub Actions CI.
+
 ## v1.15.0 (Build 16) - 2026-11-28
 
 ### Phase 4: Local OpenAI-Compatible HTTP API Platform

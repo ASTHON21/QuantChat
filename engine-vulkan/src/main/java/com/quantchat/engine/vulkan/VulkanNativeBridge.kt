@@ -1,6 +1,7 @@
 package com.quantchat.engine.vulkan
 
 import com.quantchat.engine.core.NpuNativeRuntimeProbe
+import com.quantchat.engine.core.VulkanMemoryHeapInfo
 import com.quantchat.engine.core.VulkanProbeResult
 import com.quantchat.engine.core.VulkanProbeStatus
 
@@ -118,6 +119,21 @@ object VulkanNativeBridge {
             else -> VulkanProbeStatus.PROBE_FAILED
         }
         val apiVer = map["apiVersion"]?.takeIf { it.isNotBlank() } ?: "Unavailable"
+        val parsedHeaps = map["heaps"]
+            ?.split(';')
+            ?.mapNotNull { entry ->
+                val parts = entry.trim().split(':')
+                if (parts.size < 3) return@mapNotNull null
+                val idx = parts[0].toIntOrNull() ?: return@mapNotNull null
+                val sizeMb = parts[1].toLongOrNull() ?: return@mapNotNull null
+                VulkanMemoryHeapInfo(
+                    heapIndex = idx,
+                    sizeMb = sizeMb,
+                    isDeviceLocal = parts[2] == "1",
+                    isMultiInstance = parts.getOrNull(3) == "1"
+                )
+            }
+            .orEmpty()
         return VulkanProbeResult(
             status = status,
             nativeLibraryLoaded = true,
@@ -136,9 +152,90 @@ object VulkanNativeBridge {
             bufferTransferSelfTestPassed = map["bufferSelfTest"] == "true",
             operatorSelfTestPassed = map["operatorSelfTest"] == "true",
             selfTestSummary = map["summary"]?.takeIf { it.isNotBlank() } ?: status.label,
-            reason = map["reason"]?.takeIf { it.isNotBlank() }
+            reason = map["reason"]?.takeIf { it.isNotBlank() },
+            memoryHeaps = parsedHeaps
         )
     }
+
+    fun setDiagnosticOperationId(operationId: String?) {
+        if (!isLibraryAvailable()) return
+        runCatching { nativeSetDiagnosticOperationId(operationId ?: "") }
+    }
+
+    fun drainDiagnosticRecords(): List<com.quantchat.diagnostics.NativeDiagnosticRecord> {
+        if (!isLibraryAvailable()) return emptyList()
+        val raw = runCatching { nativeDrainDiagnosticEvents() }.getOrDefault("")
+        return parseNativeDiagnosticLines(raw)
+    }
+
+    fun parseNativeDiagnosticLines(raw: String): List<com.quantchat.diagnostics.NativeDiagnosticRecord> {
+        if (raw.isBlank()) return emptyList()
+        return raw.lineSequence()
+            .filter { it.isNotBlank() }
+            .mapNotNull { line ->
+                val fields = line.split('\t').mapNotNull { token ->
+                    val eq = token.indexOf('=')
+                    if (eq <= 0) null else token.substring(0, eq) to token.substring(eq + 1)
+                }.toMap()
+                val eventType = fields["evt"]?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                val severity = runCatching {
+                    com.quantchat.diagnostics.DiagnosticSeverity.valueOf(fields["sev"] ?: "INFO")
+                }.getOrDefault(com.quantchat.diagnostics.DiagnosticSeverity.INFO)
+                val result = runCatching {
+                    com.quantchat.diagnostics.DiagnosticResult.valueOf(fields["res"] ?: "NOT_TESTED")
+                }.getOrDefault(com.quantchat.diagnostics.DiagnosticResult.NOT_TESTED)
+                val errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.fromCode(fields["err"])
+                val detailsMap = fields["det"].orEmpty()
+                    .split(';')
+                    .mapNotNull { pair ->
+                        val eq = pair.indexOf('=')
+                        if (eq <= 0) null else pair.substring(0, eq).trim() to pair.substring(eq + 1).trim()
+                    }
+                    .toMap()
+                com.quantchat.diagnostics.NativeDiagnosticRecord(
+                    timestampMs = fields["ts"]?.toLongOrNull() ?: System.currentTimeMillis(),
+                    operationId = fields["op"]?.takeIf { it.isNotBlank() },
+                    moduleId = fields["mod"].orEmpty().ifBlank { "gpu_vulkan_backend" },
+                    eventType = eventType,
+                    severity = severity,
+                    result = result,
+                    errorCode = errorCode,
+                    durationMs = fields["dur"]?.toLongOrNull()?.takeIf { it >= 0L },
+                    details = detailsMap
+                )
+            }
+            .toList()
+    }
+
+    fun configureNativeLogging(
+        logDir: java.io.File,
+        maxBytesPerFile: Long = com.quantchat.diagnostics.NativeLogFileManager.DEFAULT_MAX_FILE_BYTES,
+        maxFiles: Int = com.quantchat.diagnostics.NativeLogFileManager.DEFAULT_MAX_ROTATED_FILES
+    ) {
+        if (!isLibraryAvailable()) return
+        if (!logDir.exists()) logDir.mkdirs()
+        runCatching { nativeConfigureNativeLogging(logDir.absolutePath, maxBytesPerFile, maxFiles) }
+    }
+
+    fun shutdownNativeLogging() {
+        if (!isLibraryAvailable()) return
+        runCatching { nativeShutdownNativeLogging() }
+    }
+
+    @JvmStatic
+    external fun nativeSetDiagnosticOperationId(operationId: String)
+
+    @JvmStatic
+    external fun nativeDrainDiagnosticEvents(): String
+
+    @JvmStatic
+    external fun nativeGetDiagnosticDroppedCount(): Int
+
+    @JvmStatic
+    external fun nativeConfigureNativeLogging(logDir: String, maxBytesPerFile: Long, maxFiles: Int)
+
+    @JvmStatic
+    external fun nativeShutdownNativeLogging()
 
     @JvmStatic
     external fun nativeProbeVulkan(): String

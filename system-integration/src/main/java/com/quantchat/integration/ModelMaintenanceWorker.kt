@@ -10,6 +10,9 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
+import com.quantchat.diagnostics.DiagnosticErrorCode
+import com.quantchat.diagnostics.DiagnosticResult
+import com.quantchat.diagnostics.DiagnosticSeverity
 import java.util.concurrent.TimeUnit
 
 /**
@@ -24,6 +27,15 @@ class ModelMaintenanceWorker(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result {
+        val opCtx = LifecycleDiagnosticBridge.beginOperation(
+            operationName = "work_maintenance_sweep",
+            metadata = mapOf("run_attempt" to runAttemptCount.toString())
+        )
+        LifecycleDiagnosticBridge.record(
+            eventType = "work_maintenance_started",
+            operationContext = opCtx,
+            details = mapOf("run_attempt" to runAttemptCount.toString())
+        )
         val host = BackgroundTaskRegistry.host
         if (host == null) {
             val report = MaintenanceReport(
@@ -31,6 +43,13 @@ class ModelMaintenanceWorker(
                 summary = "Maintenance skipped: host runtime not initialized"
             )
             BackgroundTaskRegistry.updateMaintenance(report, "Skipped (host unavailable)")
+            LifecycleDiagnosticBridge.record(
+                eventType = "work_maintenance_skipped_no_host",
+                severity = DiagnosticSeverity.WARNING,
+                result = DiagnosticResult.NOT_AVAILABLE,
+                errorCode = DiagnosticErrorCode.NOT_INITIALIZED,
+                operationContext = opCtx
+            )
             return Result.success()
         }
 
@@ -41,6 +60,13 @@ class ModelMaintenanceWorker(
                 summary = "Deferred by Thermal Guard (SEVERE/CRITICAL)"
             )
             BackgroundTaskRegistry.updateMaintenance(deferredReport, "Deferred by Thermal Guard")
+            LifecycleDiagnosticBridge.record(
+                eventType = "work_maintenance_deferred_thermal",
+                severity = DiagnosticSeverity.WARNING,
+                result = DiagnosticResult.RECOVERED,
+                errorCode = DiagnosticErrorCode.THERMAL_THROTTLED,
+                operationContext = opCtx
+            )
             return Result.retry()
         }
 
@@ -53,10 +79,29 @@ class ModelMaintenanceWorker(
                     summary = "Maintenance failed: ${error.localizedMessage ?: "I/O error"}"
                 )
                 BackgroundTaskRegistry.updateMaintenance(failedReport, "Failed")
+                LifecycleDiagnosticBridge.record(
+                    eventType = "work_maintenance_failed",
+                    severity = DiagnosticSeverity.ERROR,
+                    result = DiagnosticResult.FAIL,
+                    errorCode = DiagnosticErrorCode.INTERNAL_EXCEPTION,
+                    operationContext = opCtx,
+                    immediate = true,
+                    details = mapOf("reason" to (error.localizedMessage ?: error.javaClass.simpleName))
+                )
                 return Result.retry()
             }
 
         BackgroundTaskRegistry.updateMaintenance(report, "Completed · ${report.summary}")
+        LifecycleDiagnosticBridge.record(
+            eventType = "work_maintenance_completed",
+            operationContext = opCtx,
+            details = mapOf(
+                "verified_gguf" to report.verifiedGgufCount.toString(),
+                "corrupt_gguf" to report.corruptGgufCount.toString(),
+                "stale_parts_removed" to report.stalePartFilesRemoved.toString(),
+                "pruned_sessions" to report.prunedSessionFiles.toString()
+            )
+        )
         if (inputData.getBoolean(KEY_POST_COMPLETION_NOTIFICATION, false) ||
             report.stalePartFilesRemoved > 0 ||
             report.prunedSessionFiles > 0 ||

@@ -97,6 +97,10 @@ object BackgroundTaskRegistry {
         host = executionHost
     }
 
+    fun clearHostForTests() {
+        host = null
+    }
+
     fun setAppInForeground(inForeground: Boolean) {
         _status.update { it.copy(appInForeground = inForeground) }
     }

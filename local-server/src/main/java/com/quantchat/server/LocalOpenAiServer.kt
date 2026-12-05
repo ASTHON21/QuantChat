@@ -42,6 +42,13 @@ class LocalHttpServer(
     val state: StateFlow<LocalServerState> = _state.asStateFlow()
     val accessLogs: StateFlow<List<AccessLogEntry>> = accessLogBuffer.logs
 
+    @Volatile
+    var diagnosticController: com.quantchat.diagnostics.DiagnosticController? = null
+        set(value) {
+            field = value
+            router.diagnosticController = value
+        }
+
     fun start(port: Int = DEFAULT_PORT) {
         if (acceptJob?.isActive == true) return
         val config = LocalServerConfig(port = port, idleTimeoutMinutes = 0)
@@ -74,11 +81,27 @@ class LocalHttpServer(
         if (!config.isValidPort()) {
             val err = LocalServerState.Error("Port must be between ${LocalServerConfig.MIN_PORT} and ${LocalServerConfig.MAX_PORT}.")
             _state.value = err
+            diagnosticController?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.LOCAL_HTTP_API,
+                eventType = "http_server_start_failed",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.WARNING,
+                result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.INVALID_CONFIGURATION,
+                diagnosticDetails = mapOf("port" to config.port.toString(), "reason" to err.message)
+            )
             return err
         }
         if (config.requiresAuth() && config.bearerToken.isBlank()) {
             val err = LocalServerState.Error("Bearer API Token is required when authentication or LAN access is enabled.")
             _state.value = err
+            diagnosticController?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.LOCAL_HTTP_API,
+                eventType = "http_server_start_failed",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.WARNING,
+                result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.HTTP_AUTH_FAILED,
+                diagnosticDetails = mapOf("reason" to "missing_bearer_token")
+            )
             return err
         }
 
@@ -90,6 +113,14 @@ class LocalHttpServer(
                     preflight.reason ?: "LAN mode requires an active Wi-Fi or local network connection."
                 )
                 _state.value = err
+                diagnosticController?.record(
+                    module = com.quantchat.diagnostics.DiagnosticSubsystem.LOCAL_HTTP_API,
+                    eventType = "http_server_start_failed",
+                    severity = com.quantchat.diagnostics.DiagnosticSeverity.WARNING,
+                    result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                    errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.HTTP_BIND_FAILED,
+                    diagnosticDetails = mapOf("reason" to err.message)
+                )
                 return err
             }
             if (!preflight.lanIpAddress.isNullOrBlank()) {
@@ -172,6 +203,20 @@ class LocalHttpServer(
                 )
                 activeConfig = config.copy(port = socket.localPort, advertisedLanIp = advertisedHost)
                 _state.value = running
+                diagnosticController?.record(
+                    module = com.quantchat.diagnostics.DiagnosticSubsystem.LOCAL_HTTP_API,
+                    eventType = "http_server_started",
+                    severity = com.quantchat.diagnostics.DiagnosticSeverity.INFO,
+                    result = com.quantchat.diagnostics.DiagnosticResult.PASS,
+                    diagnosticDetails = mapOf(
+                        "host" to config.hostMode.bindHost,
+                        "port" to socket.localPort.toString(),
+                        "host_mode" to config.hostMode.name,
+                        "auth_required" to config.requiresAuth().toString(),
+                        "idle_timeout_minutes" to config.idleTimeoutMinutes.toString(),
+                        "endpoints" to "/health,/v1/models,/v1/runtime,/v1/runtime/status,/v1/runtime/unload,/v1/capabilities,/v1/chat/completions,/v1/completions,/v1/embeddings"
+                    )
+                )
                 deferred.complete(running)
 
                 startIdleWatchdogIfConfigured(
@@ -187,6 +232,18 @@ class LocalHttpServer(
                 }
             } catch (e: Exception) {
                 val errState = LocalServerState.Error(e.localizedMessage ?: "Failed to bind HTTP server socket.")
+                diagnosticController?.record(
+                    module = com.quantchat.diagnostics.DiagnosticSubsystem.LOCAL_HTTP_API,
+                    eventType = "http_server_start_failed",
+                    severity = com.quantchat.diagnostics.DiagnosticSeverity.ERROR,
+                    result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                    errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.HTTP_BIND_FAILED,
+                    diagnosticDetails = mapOf(
+                        "host" to config.hostMode.bindHost,
+                        "port" to config.port.toString(),
+                        "error" to (e.localizedMessage ?: e::class.simpleName.orEmpty())
+                    )
+                )
                 if (isActive) {
                     _state.value = errState
                 }
@@ -215,6 +272,16 @@ class LocalHttpServer(
                     val elapsedIdle = clockMs() - lastActivityAtMs.get()
                     if (elapsedIdle >= timeoutMs) {
                         val reason = "Local OpenAI HTTP server auto-stopped after ${idleTimeoutMinutes}m idle."
+                        diagnosticController?.record(
+                            module = com.quantchat.diagnostics.DiagnosticSubsystem.LOCAL_HTTP_API,
+                            eventType = "http_server_watchdog_stopped",
+                            severity = com.quantchat.diagnostics.DiagnosticSeverity.INFO,
+                            result = com.quantchat.diagnostics.DiagnosticResult.PASS,
+                            diagnosticDetails = mapOf(
+                                "idle_timeout_minutes" to idleTimeoutMinutes.toString(),
+                                "reason" to reason
+                            )
+                        )
                         stopInternal()
                         onAutoStopped?.invoke(reason)
                         break
@@ -231,6 +298,8 @@ class LocalHttpServer(
     }
 
     private fun stopInternal() {
+        val wasRunning = _state.value is LocalServerState.Running || serverSocket != null
+        val prevRequests = requestCounter.get()
         acceptJob?.cancel()
         acceptJob = null
         runCatching { serverSocket?.close() }
@@ -240,6 +309,15 @@ class LocalHttpServer(
         _state.value = LocalServerState.Stopped
         startupSignal?.complete(LocalServerState.Stopped)
         startupSignal = null
+        if (wasRunning) {
+            diagnosticController?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.LOCAL_HTTP_API,
+                eventType = "http_server_stopped",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.INFO,
+                result = com.quantchat.diagnostics.DiagnosticResult.PASS,
+                diagnosticDetails = mapOf("requests_served" to prevRequests.toString())
+            )
+        }
     }
 
     private suspend fun handleClient(socket: Socket, clockMs: () -> Long) {
@@ -257,6 +335,12 @@ class LocalHttpServer(
                 val parts = requestLine.split(" ")
                 val method = parts.getOrElse(0) { "GET" }
                 val path = parts.getOrElse(1) { "/" }
+                val cleanRoute = path.substringBefore('?')
+                val httpOpCtx = diagnosticController?.beginOperation(
+                    module = com.quantchat.diagnostics.DiagnosticSubsystem.LOCAL_HTTP_API,
+                    operationName = "http_request",
+                    metadata = mapOf("method" to method, "route" to cleanRoute)
+                )
 
                 var contentLength = 0
                 var authorizationHeader: String? = null
@@ -304,15 +388,17 @@ class LocalHttpServer(
                         ),
                         extraHeaders = mapOf("WWW-Authenticate" to "Bearer realm=\"QuantChat Local API\"")
                     )
+                    val durMs = clockMs() - requestStartMs
                     accessLogBuffer.record(
                         timestampMs = requestStartMs,
                         clientIp = clientIp,
                         method = method,
                         path = path,
                         statusCode = 401,
-                        durationMs = clockMs() - requestStartMs,
+                        durationMs = durMs,
                         authOutcome = authOutcome
                     )
+                    recordHttpDiagnostic(httpOpCtx, method, cleanRoute, 401, durMs, authOutcome)
                     return
                 }
 
@@ -326,15 +412,17 @@ class LocalHttpServer(
                         body = """{"error":{"message":"Request body exceeds 1MB limit.","type":"invalid_request_error","code":"payload_too_large"}}"""
                     )
                     writeBufferedResponse(out, payloadTooLarge)
+                    val durMs = clockMs() - requestStartMs
                     accessLogBuffer.record(
                         timestampMs = requestStartMs,
                         clientIp = clientIp,
                         method = method,
                         path = path,
                         statusCode = 413,
-                        durationMs = clockMs() - requestStartMs,
+                        durationMs = durMs,
                         authOutcome = authOutcome
                     )
+                    recordHttpDiagnostic(httpOpCtx, method, cleanRoute, 413, durMs, authOutcome)
                     return
                 }
 
@@ -360,15 +448,17 @@ class LocalHttpServer(
                 val streamFn = result.sseStream
                 if (streamFn == null) {
                     writeBufferedResponse(out, result)
+                    val durMs = clockMs() - requestStartMs
                     accessLogBuffer.record(
                         timestampMs = requestStartMs,
                         clientIp = clientIp,
                         method = method,
                         path = path,
                         statusCode = result.statusCode,
-                        durationMs = clockMs() - requestStartMs,
+                        durationMs = durMs,
                         authOutcome = authOutcome
                     )
+                    recordHttpDiagnostic(httpOpCtx, method, cleanRoute, result.statusCode, durMs, authOutcome)
                     return
                 }
 
@@ -414,15 +504,17 @@ class LocalHttpServer(
                     }
                 } finally {
                     disconnectMonitor?.cancel()
+                    val durMs = clockMs() - requestStartMs
                     accessLogBuffer.record(
                         timestampMs = requestStartMs,
                         clientIp = clientIp,
                         method = method,
                         path = path,
                         statusCode = result.statusCode,
-                        durationMs = clockMs() - requestStartMs,
+                        durationMs = durMs,
                         authOutcome = authOutcome
                     )
+                    recordHttpDiagnostic(httpOpCtx, method, cleanRoute, result.statusCode, durMs, authOutcome)
                 }
             }
         } finally {
@@ -431,6 +523,59 @@ class LocalHttpServer(
             }
             inFlightRequests.decrementAndGet()
         }
+    }
+
+    private fun recordHttpDiagnostic(
+        opCtx: com.quantchat.diagnostics.DiagnosticOperationContext?,
+        method: String,
+        route: String,
+        statusCode: Int,
+        durationMs: Long,
+        authOutcome: RequestAuthOutcome
+    ) {
+        val ctrl = diagnosticController ?: return
+        val sev = when {
+            statusCode == 401 -> com.quantchat.diagnostics.DiagnosticSeverity.WARNING
+            statusCode >= 500 -> com.quantchat.diagnostics.DiagnosticSeverity.ERROR
+            statusCode >= 400 -> com.quantchat.diagnostics.DiagnosticSeverity.WARNING
+            else -> com.quantchat.diagnostics.DiagnosticSeverity.INFO
+        }
+        val res = when {
+            statusCode in 200..299 -> com.quantchat.diagnostics.DiagnosticResult.PASS
+            else -> com.quantchat.diagnostics.DiagnosticResult.FAIL
+        }
+        val errCode = when (statusCode) {
+            401 -> com.quantchat.diagnostics.DiagnosticErrorCode.HTTP_AUTH_FAILED
+            503 -> com.quantchat.diagnostics.DiagnosticErrorCode.HTTP_SERVER_BUSY
+            in 400..599 -> com.quantchat.diagnostics.DiagnosticErrorCode.NETWORK_ERROR
+            else -> com.quantchat.diagnostics.DiagnosticErrorCode.NONE
+        }
+        ctrl.record(
+            module = com.quantchat.diagnostics.DiagnosticSubsystem.LOCAL_HTTP_API,
+            eventType = if (statusCode == 401) "http_request_auth_rejected" else "http_request_completed",
+            severity = sev,
+            result = res,
+            errorCode = errCode,
+            operationContext = opCtx,
+            durationMs = durationMs.coerceAtLeast(0L),
+            diagnosticDetails = mapOf(
+                "method" to method,
+                "route" to route,
+                "status_code" to statusCode.toString(),
+                "auth_outcome" to authOutcome.name
+            )
+        )
+        ctrl.metrics?.recordDuration(
+            metricId = com.quantchat.diagnostics.DiagnosticMetricId.HTTP_REQUEST_LATENCY_MS,
+            durationMs = durationMs.coerceAtLeast(0L),
+            operationId = opCtx?.operationId,
+            tags = mapOf("route" to route, "status" to statusCode.toString())
+        )
+        ctrl.metrics?.incrementCounter(
+            counterName = "http_requests_total",
+            module = com.quantchat.diagnostics.DiagnosticSubsystem.LOCAL_HTTP_API,
+            operationId = opCtx?.operationId
+        )
     }
 
     private fun recordAuthorizedActivity(nowMs: Long) {

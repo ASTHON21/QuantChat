@@ -10,19 +10,82 @@ data class ReleaseChangelogEntry(
     val highlights: List<String>
 )
 
+data class VersionAxesBreakdown(
+    val ui: Int,
+    val core: Int,
+    val diagnostics: Int,
+    val security: Int
+)
+
 object AppReleaseInfo {
     val versionName: String get() = BuildConfig.VERSION_NAME
     val versionCode: Int get() = BuildConfig.VERSION_CODE
     val buildType: String get() = BuildConfig.BUILD_TYPE
     val gitSha: String get() = BuildConfig.GIT_SHA
     val fullVersionLabel: String get() = "v$versionName ($versionCode)"
+    val versionAxes: VersionAxesBreakdown get() = parseVersionAxes(versionName)
+
+    fun parseVersionAxes(rawVersion: String = versionName): VersionAxesBreakdown {
+        val cleaned = rawVersion.trim().removePrefix("v").removePrefix("V")
+        val segments = cleaned.split('.').mapNotNull { it.trim().toIntOrNull() }
+        return VersionAxesBreakdown(
+            ui = segments.getOrElse(0) { 0 },
+            core = segments.getOrElse(1) { 0 },
+            diagnostics = segments.getOrElse(2) { 0 },
+            security = segments.getOrElse(3) { 0 }
+        )
+    }
 
     val changelog: List<ReleaseChangelogEntry> = listOf(
+        ReleaseChangelogEntry(
+            version = "v2.15.3.1",
+            buildNumber = 20,
+            date = "2026-12-01",
+            badge = "CURRENT",
+            highlights = listOf(
+                "Diagnostics = 3 (P8-C Application-Wide Integration): Automated event emission, operation_id correlation, and hardware/runtime metrics across Hardware/CPU, Vulkan GPU/CPU Failover, Memory (PEAK_MEMORY_MB + OOM guard), Thermal API, Inference Engine, Session KV manifests, Model/Download lifecycle, Local HTTP API/SSE, Android FGS/WorkManager/Application lifecycle, and Agent workflow correlation.",
+                "Urgent Immediate Persistence & Init Ordering Fix: Added DiagnosticController.recordImmediate for critical thermal shutdowns, OutOfMemoryError, GGUF verification failures, FGS timeouts/background blocks, and unclean prior process restarts; fixed QuantRuntimeHost property initialization ordering before QuantDiagnosticCoordinator construction.",
+                "Radical Honesty & Privacy: Explicitly distinguishes unsupported Thermal API from NOMINAL, flags CPU affinity/frequency controls unsupported, keeps AGENT_MANAGER NOT_AVAILABLE, documents Model Rollback as unimplemented, strips tokens/private chat content, and scopes JVM/Robolectric tests separately from unverified C++ NDK/device execution."
+            )
+        ),
+        ReleaseChangelogEntry(
+            version = "v2.15.2.1",
+            buildNumber = 19,
+            date = "2026-12-01",
+            badge = "RELEASED",
+            highlights = listOf(
+                "Diagnostics = 2 (P8-B Storage & Metrics): Added SQLite DiagnosticStorage (v1 -> v2 migration, filtered/paginated queries, bounded retention cleanup, corruption recovery) plus unified DefaultMetricsCollector covering all 11 real hardware, inference, download, and HTTP metrics without fabricated values.",
+                "Native & Kotlin Rotating Logs (:engine-vulkan / :engine-core): Added non-blocking async background C++ log rotation and Kotlin NativeLogFileManager capturing JNI, load, alloc, and inference errors with operation_id correlation.",
+                "Privacy Filter & Bundle Export: Enforced DiagnosticPrivacyFilter across SQLite, native log files, and DiagnosticBundleExporter (JSON + ZIP runtime/health/events/metrics/logs) never storing API keys, tokens, or chat content."
+            )
+        ),
+        ReleaseChangelogEntry(
+            version = "v2.15.1.1",
+            buildNumber = 18,
+            date = "2026-11-30",
+            badge = "RELEASED",
+            highlights = listOf(
+                "Diagnostics = 1 (P8-A Foundation): Established backend-independent DiagnosticController, DiagnosticRegistry, unified DiagnosticEvent schema, DiagnosticErrorCode, DiagnosticOperationContext (operation_id correlation), and async non-blocking Channel dispatch in :engine-core.",
+                "JNI / C++ Adapter (:engine-vulkan): Added bounded C++17 NativeDiagBuffer, JNI drain/correlation entry points, and VulkanNativeDiagnosticAdapter translating native records without exposing llama.cpp internals.",
+                "11-Subsystem Registration (:app): Wired QuantDiagnosticCoordinator on QuantRuntimeHost registering all 11 canonical subsystems and reporting true initialization states (including AGENT_MANAGER as NOT_AVAILABLE)."
+            )
+        ),
+        ReleaseChangelogEntry(
+            version = "v2.15.0.1",
+            buildNumber = 17,
+            date = "2026-11-29",
+            badge = "RELEASED",
+            highlights = listOf(
+                "UI = 2 (M3 Dual-Audience Redesign): Replaced the single long settings sheet with a 3-tab NavigationBar / adaptive NavigationRail shell (Chats | Models | Console), high-contrast system-following Dark/Light themes, expressive 16–24dp rounded surfaces, and an expandable inline telemetry drawer.",
+                "Security = 1 (Phase 4 API & Transport Hardening): Formalized 127.0.0.1 loopback default, opt-in 0.0.0.0 LAN confirmation + Wi-Fi preflight, constant-time Bearer token auth & rotation, network_security_config.xml cleartext restrictions, and sanitized Access Logs under the 4th Security axis.",
+                "4-Axis Versioning & Engineering Governance: Adopted v<UI>.<Core>.<Diagnostics>.<Security> in version.properties, added PROJECT_PRINCIPLES.md (GitHub push checklist & radical honesty rules), and enforced CI 4-segment + changelog verification."
+            )
+        ),
         ReleaseChangelogEntry(
             version = "v1.15.0",
             buildNumber = 16,
             date = "2026-11-28",
-            badge = "CURRENT",
+            badge = "RELEASED",
             highlights = listOf(
                 "Phase 4: Upgraded local OpenAI-compatible HTTP API platform (http://127.0.0.1:8080/v1) implementing /health, /v1/models, /v1/runtime, /v1/runtime/status, /v1/runtime/unload, /v1/capabilities, /v1/chat/completions, /v1/completions (raw prompt mode), and batch /v1/embeddings.",
                 "Added true HTTP Transfer-Encoding: chunked SSE streaming (stream: true), full temperature / top_p / max_tokens / stop sequence enforcement, client disconnect -> backend.cancel(), and busy 503 engine_busy / model_not_loaded protection.",

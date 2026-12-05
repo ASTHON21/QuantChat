@@ -44,6 +44,9 @@ class LocalOpenAiRouter(
     private val executionMutex = Mutex()
     private val createdAtMs = System.currentTimeMillis()
 
+    @Volatile
+    var diagnosticController: com.quantchat.diagnostics.DiagnosticController? = null
+
     suspend fun routeRequest(
         method: String,
         path: String,
@@ -442,19 +445,62 @@ class LocalOpenAiRouter(
             statusCode = 200,
             statusText = "OK",
             contentType = "text/event-stream; charset=utf-8",
-            onClientDisconnect = { runCatching { backend.cancel() } },
+            onClientDisconnect = {
+                diagnosticController?.record(
+                    module = com.quantchat.diagnostics.DiagnosticSubsystem.LOCAL_HTTP_API,
+                    eventType = "http_sse_stream_cancelled",
+                    severity = com.quantchat.diagnostics.DiagnosticSeverity.WARNING,
+                    result = com.quantchat.diagnostics.DiagnosticResult.RECOVERED,
+                    errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.OPERATION_CANCELLED,
+                    diagnosticDetails = mapOf(
+                        "stream_id" to streamId,
+                        "client_disconnected" to "true"
+                    )
+                )
+                runCatching { backend.cancel() }
+            },
             sseStream = { writer ->
                 executionMutex.withLock {
                     val ready = backend.lifecycleState.value as? EngineLifecycleState.Ready
                     if (ready == null || !capabilitiesProvider().chat) {
+                        diagnosticController?.record(
+                            module = com.quantchat.diagnostics.DiagnosticSubsystem.LOCAL_HTTP_API,
+                            eventType = "http_request_model_unavailable",
+                            severity = com.quantchat.diagnostics.DiagnosticSeverity.WARNING,
+                            result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                            errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.HTTP_SERVER_BUSY,
+                            diagnosticDetails = mapOf("reason" to "model_unavailable_before_sse")
+                        )
                         writer.sendData(errorJson("Model became unavailable before streaming started.", "engine_busy"))
                         writer.sendDone()
                         return@withLock
                     }
                     val modelName = ready.config.displayName
+                    diagnosticController?.record(
+                        module = com.quantchat.diagnostics.DiagnosticSubsystem.LOCAL_HTTP_API,
+                        eventType = "http_sse_stream_started",
+                        severity = com.quantchat.diagnostics.DiagnosticSeverity.INFO,
+                        result = com.quantchat.diagnostics.DiagnosticResult.PASS,
+                        diagnosticDetails = mapOf(
+                            "stream_id" to streamId,
+                            "is_chat" to isChatCompletion.toString(),
+                            "model" to modelName
+                        )
+                    )
                     if (isChatCompletion) {
                         val roleChunk = buildChatSseChunk(streamId, createdSec, modelName, "assistant", null, null)
                         if (!writer.sendData(roleChunk)) {
+                            diagnosticController?.record(
+                                module = com.quantchat.diagnostics.DiagnosticSubsystem.LOCAL_HTTP_API,
+                                eventType = "http_sse_stream_cancelled",
+                                severity = com.quantchat.diagnostics.DiagnosticSeverity.WARNING,
+                                result = com.quantchat.diagnostics.DiagnosticResult.RECOVERED,
+                                errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.OPERATION_CANCELLED,
+                                diagnosticDetails = mapOf(
+                                    "stream_id" to streamId,
+                                    "client_disconnected" to "true"
+                                )
+                            )
                             runCatching { backend.cancel() }
                             return@withLock
                         }
@@ -477,6 +523,7 @@ class LocalOpenAiRouter(
                     var clientDisconnected = false
                     var customStopMatched = false
                     var finishReason = "stop"
+                    var streamFailed = false
 
                     try {
                         backend.generate(request).collect { event ->
@@ -521,18 +568,52 @@ class LocalOpenAiRouter(
                         }
                     } catch (e: CancellationException) {
                         runCatching { backend.cancel() }
+                        diagnosticController?.record(
+                            module = com.quantchat.diagnostics.DiagnosticSubsystem.LOCAL_HTTP_API,
+                            eventType = "http_sse_stream_cancelled",
+                            severity = com.quantchat.diagnostics.DiagnosticSeverity.WARNING,
+                            result = com.quantchat.diagnostics.DiagnosticResult.RECOVERED,
+                            errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.OPERATION_CANCELLED,
+                            diagnosticDetails = mapOf(
+                                "stream_id" to streamId,
+                                "client_disconnected" to clientDisconnected.toString()
+                            )
+                        )
                         if (!clientDisconnected) throw e
                     } catch (err: Throwable) {
+                        streamFailed = true
+                        diagnosticController?.record(
+                            module = com.quantchat.diagnostics.DiagnosticSubsystem.LOCAL_HTTP_API,
+                            eventType = "http_sse_stream_failed",
+                            severity = com.quantchat.diagnostics.DiagnosticSeverity.ERROR,
+                            result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                            errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.GENERATION_FAILED,
+                            diagnosticDetails = mapOf(
+                                "stream_id" to streamId,
+                                "error" to (err.message ?: err::class.simpleName.orEmpty())
+                            )
+                        )
                         if (!clientDisconnected) writer.sendData(errorJson(err.message ?: "Streaming error", "engine_error"))
                     }
 
-                    if (!clientDisconnected) {
+                    if (!clientDisconnected && !streamFailed) {
                         val finalChunk = if (isChatCompletion) {
                             buildChatSseChunk(streamId, createdSec, modelName, null, null, finishReason)
                         } else {
                             buildTextSseChunk(streamId, createdSec, modelName, "", finishReason)
                         }
                         if (writer.sendData(finalChunk)) writer.sendDone()
+                        diagnosticController?.record(
+                            module = com.quantchat.diagnostics.DiagnosticSubsystem.LOCAL_HTTP_API,
+                            eventType = "http_sse_stream_completed",
+                            severity = com.quantchat.diagnostics.DiagnosticSeverity.INFO,
+                            result = com.quantchat.diagnostics.DiagnosticResult.PASS,
+                            diagnosticDetails = mapOf(
+                                "stream_id" to streamId,
+                                "finish_reason" to finishReason,
+                                "emitted_chars" to emittedLength.toString()
+                            )
+                        )
                     }
                 }
             }
@@ -633,7 +714,7 @@ class LocalOpenAiRouter(
 
     private fun checkReadyOrBusyError(): HttpRouteResult? {
         val state = backend.lifecycleState.value
-        return when {
+        val result = when {
             state is EngineLifecycleState.Generating -> HttpRouteResult(503, "Service Unavailable", body = errorJson("Local engine is currently generating (${state.tokensEmitted} tokens emitted).", "engine_busy"))
             state is EngineLifecycleState.Benchmarking -> HttpRouteResult(503, "Service Unavailable", body = errorJson("Local engine is currently running a benchmark.", "engine_busy"))
             state is EngineLifecycleState.LoadingModel || state is EngineLifecycleState.Unloading -> HttpRouteResult(503, "Service Unavailable", body = errorJson("Local engine is transitioning model state.", "engine_busy"))
@@ -641,5 +722,29 @@ class LocalOpenAiRouter(
             externalBusyProvider() -> HttpRouteResult(503, "Service Unavailable", body = errorJson("Local engine is busy with an active app task.", "engine_busy"))
             else -> null
         }
+        if (result != null) {
+            val reason = if (state !is EngineLifecycleState.Ready &&
+                state !is EngineLifecycleState.Generating &&
+                state !is EngineLifecycleState.Benchmarking &&
+                state !is EngineLifecycleState.LoadingModel &&
+                state !is EngineLifecycleState.Unloading
+            ) {
+                "model_not_loaded"
+            } else {
+                "engine_busy"
+            }
+            diagnosticController?.record(
+                module = com.quantchat.diagnostics.DiagnosticSubsystem.LOCAL_HTTP_API,
+                eventType = "http_request_model_unavailable",
+                severity = com.quantchat.diagnostics.DiagnosticSeverity.WARNING,
+                result = com.quantchat.diagnostics.DiagnosticResult.FAIL,
+                errorCode = com.quantchat.diagnostics.DiagnosticErrorCode.HTTP_SERVER_BUSY,
+                diagnosticDetails = mapOf(
+                    "reason" to reason,
+                    "lifecycle_state" to (state::class.simpleName ?: "Unknown")
+                )
+            )
+        }
+        return result
     }
 }

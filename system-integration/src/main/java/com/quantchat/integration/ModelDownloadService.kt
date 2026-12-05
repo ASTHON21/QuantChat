@@ -6,6 +6,9 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.ServiceCompat
+import com.quantchat.diagnostics.DiagnosticErrorCode
+import com.quantchat.diagnostics.DiagnosticResult
+import com.quantchat.diagnostics.DiagnosticSeverity
 
 class ModelDownloadService : Service() {
 
@@ -19,12 +22,23 @@ class ModelDownloadService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_PAUSE -> {
+                LifecycleDiagnosticBridge.record(
+                    eventType = "fgs_download_action",
+                    details = mapOf("action" to "pause", "start_id" to startId.toString())
+                )
                 BackgroundTaskRegistry.host?.onPauseDownloadFromNotification()
                 stopSelfAndClearForeground("Paused")
                 return START_NOT_STICKY
             }
 
             ACTION_CANCEL, ACTION_STOP -> {
+                LifecycleDiagnosticBridge.record(
+                    eventType = "fgs_download_action",
+                    details = mapOf(
+                        "action" to (intent.action?.substringAfterLast('.')?.lowercase() ?: "stop"),
+                        "start_id" to startId.toString()
+                    )
+                )
                 BackgroundTaskRegistry.host?.onCancelDownloadFromNotification()
                 stopSelfAndClearForeground("Cancelled")
                 return START_NOT_STICKY
@@ -39,6 +53,18 @@ class ModelDownloadService : Service() {
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         // Android 14/15+ dataSync FGS timeout guard: pause cleanly instead of crashing.
+        LifecycleDiagnosticBridge.record(
+            eventType = "fgs_download_timeout",
+            severity = DiagnosticSeverity.WARNING,
+            result = DiagnosticResult.FAIL,
+            errorCode = DiagnosticErrorCode.LIFECYCLE_BACKGROUND_RESTRICTED,
+            immediate = true,
+            details = mapOf(
+                "service" to "download",
+                "start_id" to startId.toString(),
+                "fgs_type" to fgsType.toString()
+            )
+        )
         BackgroundTaskRegistry.host?.onPauseDownloadFromNotification()
         stopSelfAndClearForeground("Paused (OS dataSync FGS time limit)")
     }
@@ -50,6 +76,10 @@ class ModelDownloadService : Service() {
                 current.copy(foregroundActive = false)
             )
         }
+        LifecycleDiagnosticBridge.record(
+            eventType = "fgs_download_destroyed",
+            details = mapOf("was_running" to current.isRunning.toString())
+        )
         super.onDestroy()
     }
 
@@ -59,6 +89,10 @@ class ModelDownloadService : Service() {
             lastLaunchOutcome = ForegroundLaunchOutcome.STARTED
         )
         BackgroundTaskRegistry.updateDownloadService(current)
+        LifecycleDiagnosticBridge.record(
+            eventType = "fgs_download_started",
+            details = mapOf("model" to current.modelName.ifBlank { current.fileName })
+        )
 
         val notification = QuantNotificationChannels.buildDownloadNotification(this, current)
         val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
