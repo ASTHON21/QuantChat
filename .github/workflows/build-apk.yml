@@ -187,7 +187,7 @@ jobs:
           ls -lh engine-vulkan/src/main/jniLibs/arm64-v8a/libquantchat_vulkan.so
 
       - name: Run unit tests
-        run: gradle :app:testDebugUnitTest --no-daemon --stacktrace --max-workers=2
+        run: gradle :app:testDebugUnitTest --no-daemon --stacktrace --console=plain --max-workers=2
 
       - name: Upload unit test failure reports
         if: failure()

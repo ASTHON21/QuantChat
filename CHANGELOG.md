@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.15.5.1 (Build 22) - 2026-12-05
+
+### UI=2 · Core=15 · Diagnostics=5 · Security=1 — Diagnostic Persistence Flush Barrier & CI Test Determinism
+- **Async Persistence Flush Barrier (`:engine-core`, `DefaultDiagnosticController` & `DefaultMetricsCollector`)**: Tracked monotonic submitted vs. settled event/metric sequences so `flushPendingPersistence()` waits for in-flight consumer batches already popped from `eventChannel` / metrics `channel` to complete SQLite insertion before returning, eliminating multi-core CI query races.
+- **Test #5 Offline Shadow & Assertion Observability (`Phase8_CAutomatedDiagnosticsIntegrationTest`)**: Explicitly enforced `setDefaultNetworkActive(false)` + `repo.isNetworkConnected()` pre/post assertions around offline Hub error paths and added descriptive failure messages to every assertion in Test #5.
+- **Plain-Console CI Failure Output (`.github/workflows/build-apk.yml`)**: Added `--console=plain` to `:app:testDebugUnitTest` on CI so full assertion messages and stacktraces render cleanly in workflow logs.
+
 ## v2.15.4.1 (Build 21) - 2026-12-04
 
 ### UI=2 · Core=15 · Diagnostics=4 · Security=1 — GitHub Actions CI Build, KSP2 & Test Observability Fix

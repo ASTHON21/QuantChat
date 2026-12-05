@@ -13,8 +13,10 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
@@ -125,12 +127,25 @@ class DefaultDiagnosticController(
     private val closed = AtomicBoolean(false)
     private val droppedCount = AtomicLong(0L)
     private val persistedSinceRetention = AtomicLong(0L)
+    private val submittedCount = AtomicLong(0L)
+    private val settledLock = Any()
+    private var settledCount = 0L
+    private val settledFlow = MutableStateFlow(0L)
+
+    private fun markSettled(delta: Long) {
+        if (delta <= 0L) return
+        synchronized(settledLock) {
+            settledCount += delta
+            settledFlow.value = settledCount
+        }
+    }
 
     private val eventChannel = Channel<DiagnosticEvent>(
         capacity = channelCapacity.coerceAtLeast(32),
         onBufferOverflow = BufferOverflow.DROP_OLDEST
     ) {
         droppedCount.incrementAndGet()
+        markSettled(1L)
     }
 
     private val _events = MutableSharedFlow<DiagnosticEvent>(
@@ -155,29 +170,33 @@ class DefaultDiagnosticController(
                     batch.add(next)
                 }
 
-                synchronized(historyLock) {
-                    val cap = maxInMemoryEvents.coerceAtLeast(16)
+                try {
+                    synchronized(historyLock) {
+                        val cap = maxInMemoryEvents.coerceAtLeast(16)
+                        for (event in batch) {
+                            if (recentHistory.size >= cap) {
+                                recentHistory.removeFirst()
+                            }
+                            recentHistory.addLast(event)
+                        }
+                    }
                     for (event in batch) {
-                        if (recentHistory.size >= cap) {
-                            recentHistory.removeFirst()
-                        }
-                        recentHistory.addLast(event)
+                        _events.tryEmit(event)
                     }
-                }
-                for (event in batch) {
-                    _events.tryEmit(event)
-                }
 
-                if (storage != null) {
-                    val persistList = batch.toList()
-                    withContext(ioDispatcher) {
-                        runCatching { storage.insertEvents(persistList) }
-                        val since = persistedSinceRetention.addAndGet(persistList.size.toLong())
-                        if (retentionCheckEveryEvents > 0 && since >= retentionCheckEveryEvents) {
-                            persistedSinceRetention.set(0L)
-                            runCatching { storage.enforceRetention(retentionPolicy) }
+                    if (storage != null) {
+                        val persistList = batch.toList()
+                        withContext(ioDispatcher) {
+                            runCatching { storage.insertEvents(persistList) }
+                            val since = persistedSinceRetention.addAndGet(persistList.size.toLong())
+                            if (retentionCheckEveryEvents > 0 && since >= retentionCheckEveryEvents) {
+                                persistedSinceRetention.set(0L)
+                                runCatching { storage.enforceRetention(retentionPolicy) }
+                            }
                         }
                     }
+                } finally {
+                    markSettled(batch.size.toLong())
                 }
             }
         }
@@ -234,9 +253,11 @@ class DefaultDiagnosticController(
     override fun tryRecord(event: DiagnosticEvent): Boolean {
         if (closed.get()) return false
         val clean = DiagnosticPrivacyFilter.sanitizeEvent(event)
+        submittedCount.incrementAndGet()
         val sendResult = eventChannel.trySend(clean)
         if (!sendResult.isSuccess) {
             droppedCount.incrementAndGet()
+            markSettled(1L)
             return false
         }
         if (shouldMirrorToNativeLog(clean)) {
@@ -337,30 +358,44 @@ class DefaultDiagnosticController(
     }
 
     override suspend fun flushPendingPersistence() {
+        val targetSeq = submittedCount.get()
         val drained = ArrayList<DiagnosticEvent>()
         while (true) {
             val next = eventChannel.tryReceive().getOrNull() ?: break
             drained.add(next)
         }
         if (drained.isNotEmpty()) {
-            synchronized(historyLock) {
-                val cap = maxInMemoryEvents.coerceAtLeast(16)
-                for (event in drained) {
-                    if (recentHistory.size >= cap) {
-                        recentHistory.removeFirst()
+            try {
+                synchronized(historyLock) {
+                    val cap = maxInMemoryEvents.coerceAtLeast(16)
+                    for (event in drained) {
+                        if (recentHistory.size >= cap) {
+                            recentHistory.removeFirst()
+                        }
+                        recentHistory.addLast(event)
                     }
-                    recentHistory.addLast(event)
                 }
+                for (event in drained) {
+                    _events.tryEmit(event)
+                }
+                if (storage != null) {
+                    withContext(ioDispatcher) {
+                        runCatching { storage.insertEvents(drained) }
+                    }
+                }
+            } finally {
+                markSettled(drained.size.toLong())
             }
-            for (event in drained) {
-                _events.tryEmit(event)
-            }
-            if (storage != null) {
-                withContext(ioDispatcher) {
-                    runCatching { storage.insertEvents(drained) }
+        }
+        if (!closed.get()) {
+            val currentSettled = synchronized(settledLock) { settledCount }
+            if (currentSettled < targetSeq) {
+                withTimeoutOrNull(10_000L) {
+                    settledFlow.first { it >= targetSeq || closed.get() }
                 }
             }
         }
+        metrics?.flushPendingPersistence()
     }
 
     override fun recentEvents(limit: Int): List<DiagnosticEvent> {
@@ -463,6 +498,9 @@ class DefaultDiagnosticController(
     override fun shutdown() {
         if (closed.compareAndSet(false, true)) {
             eventChannel.close()
+            synchronized(settledLock) {
+                settledFlow.value = Long.MAX_VALUE
+            }
             scope.cancel()
             metrics?.shutdown()
             nativeLogManager?.shutdown()

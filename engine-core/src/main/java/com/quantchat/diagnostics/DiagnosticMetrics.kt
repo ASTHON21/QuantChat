@@ -10,8 +10,11 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 enum class DiagnosticMetricType {
@@ -126,6 +129,8 @@ interface MetricsCollector {
 
     suspend fun queryHistoricalMetrics(query: DiagnosticMetricQuery = DiagnosticMetricQuery()): List<DiagnosticMetricSample>
 
+    suspend fun flushPendingPersistence() {}
+
     fun droppedSampleCount(): Long
 
     fun shutdown()
@@ -144,6 +149,7 @@ class DefaultMetricsCollector(
     }
 
     private val scope = CoroutineScope(workerDispatcher + SupervisorJob())
+    private val closed = AtomicBoolean(false)
     private val droppedSamples = AtomicLong(0L)
     private val latestByName = ConcurrentHashMap<String, DiagnosticMetricSample>()
     private val countersMap = ConcurrentHashMap<String, AtomicLong>()
@@ -155,11 +161,25 @@ class DefaultMetricsCollector(
     private val _snapshotFlow = MutableStateFlow(DiagnosticPerformanceSnapshot())
     override val snapshotFlow: StateFlow<DiagnosticPerformanceSnapshot> = _snapshotFlow.asStateFlow()
 
+    private val submittedCount = AtomicLong(0L)
+    private val settledLock = Any()
+    private var settledCount = 0L
+    private val settledFlow = MutableStateFlow(0L)
+
+    private fun markSettled(delta: Long) {
+        if (delta <= 0L) return
+        synchronized(settledLock) {
+            settledCount += delta
+            settledFlow.value = settledCount
+        }
+    }
+
     private val channel = Channel<PendingMetricItem>(
         capacity = channelCapacity.coerceAtLeast(64),
         onBufferOverflow = BufferOverflow.DROP_OLDEST
     ) {
         droppedSamples.incrementAndGet()
+        markSettled(1L)
     }
 
     init {
@@ -169,18 +189,25 @@ class DefaultMetricsCollector(
             for (first in channel) {
                 sampleBatch.clear()
                 counterBatch.clear()
+                var batchCount = 0L
                 collectItem(first, sampleBatch, counterBatch)
+                batchCount++
                 while (sampleBatch.size < 32) {
                     val next = channel.tryReceive().getOrNull() ?: break
                     collectItem(next, sampleBatch, counterBatch)
+                    batchCount++
                 }
-                if (storage != null) {
-                    if (sampleBatch.isNotEmpty()) {
-                        runCatching { storage.insertMetrics(sampleBatch) }
+                try {
+                    if (storage != null) {
+                        if (sampleBatch.isNotEmpty()) {
+                            runCatching { storage.insertMetrics(sampleBatch) }
+                        }
+                        if (counterBatch.isNotEmpty()) {
+                            runCatching { storage.upsertCounters(counterBatch.values.toList()) }
+                        }
                     }
-                    if (counterBatch.isNotEmpty()) {
-                        runCatching { storage.upsertCounters(counterBatch.values.toList()) }
-                    }
+                } finally {
+                    markSettled(batchCount)
                 }
             }
         }
@@ -292,7 +319,13 @@ class DefaultMetricsCollector(
                 tags = DiagnosticPrivacyFilter.sanitizeMap(tags)
             )
         )
-        channel.trySend(PendingMetricItem.CounterItem(snapshot))
+        if (!closed.get()) {
+            submittedCount.incrementAndGet()
+            val counterSent = channel.trySend(PendingMetricItem.CounterItem(snapshot))
+            if (!counterSent.isSuccess) {
+                markSettled(1L)
+            }
+        }
         publishSnapshot(now)
         return newVal
     }
@@ -305,9 +338,13 @@ class DefaultMetricsCollector(
             }
             inMemoryHistory.addLast(sample)
         }
-        val sent = channel.trySend(PendingMetricItem.SampleItem(sample))
-        if (!sent.isSuccess) {
-            droppedSamples.incrementAndGet()
+        if (!closed.get()) {
+            submittedCount.incrementAndGet()
+            val sent = channel.trySend(PendingMetricItem.SampleItem(sample))
+            if (!sent.isSuccess) {
+                droppedSamples.incrementAndGet()
+                markSettled(1L)
+            }
         }
         publishSnapshot(sample.timestampMs)
     }
@@ -345,11 +382,51 @@ class DefaultMetricsCollector(
         return ordered.drop(safeOffset).take(safeLimit)
     }
 
+    override suspend fun flushPendingPersistence() {
+        val targetSeq = submittedCount.get()
+        val sampleBatch = ArrayList<DiagnosticMetricSample>()
+        val counterBatch = LinkedHashMap<String, DiagnosticCounterSnapshot>()
+        var drainedCount = 0L
+        while (true) {
+            val next = channel.tryReceive().getOrNull() ?: break
+            collectItem(next, sampleBatch, counterBatch)
+            drainedCount++
+        }
+        if (drainedCount > 0L) {
+            try {
+                val activeStorage = storage
+                if (activeStorage != null) {
+                    if (sampleBatch.isNotEmpty()) {
+                        runCatching { activeStorage.insertMetrics(sampleBatch) }
+                    }
+                    if (counterBatch.isNotEmpty()) {
+                        runCatching { activeStorage.upsertCounters(counterBatch.values.toList()) }
+                    }
+                }
+            } finally {
+                markSettled(drainedCount)
+            }
+        }
+        if (!closed.get()) {
+            val currentSettled = synchronized(settledLock) { settledCount }
+            if (currentSettled < targetSeq) {
+                withTimeoutOrNull(10_000L) {
+                    settledFlow.first { it >= targetSeq || closed.get() }
+                }
+            }
+        }
+    }
+
     override fun droppedSampleCount(): Long = droppedSamples.get()
 
     override fun shutdown() {
-        channel.close()
-        scope.cancel()
+        if (closed.compareAndSet(false, true)) {
+            channel.close()
+            synchronized(settledLock) {
+                settledFlow.value = Long.MAX_VALUE
+            }
+            scope.cancel()
+        }
     }
 
     companion object {

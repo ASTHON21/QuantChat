@@ -38,10 +38,21 @@ object AppReleaseInfo {
 
     val changelog: List<ReleaseChangelogEntry> = listOf(
         ReleaseChangelogEntry(
+            version = "v2.15.5.1",
+            buildNumber = 22,
+            date = "2026-12-05",
+            badge = "CURRENT",
+            highlights = listOf(
+                "Diagnostic Flush Barrier (:engine-core): Added monotonic submitted/settled tracking to DefaultDiagnosticController and DefaultMetricsCollector so flushPendingPersistence() waits for in-flight consumer SQLite writes already dequeued from async channels.",
+                "Test #5 Network & Assertion Hardening: Enforced explicit online/offline network capability checks (setDefaultNetworkActive(false)) and descriptive failure diagnostics across download resume, SHA-256 verification, SAF import, delete guard, and token scrubbing checks.",
+                "CI Log Clarity (.github/workflows/build-apk.yml): Enabled --console=plain on CI :app:testDebugUnitTest runs to preserve full failure details."
+            )
+        ),
+        ReleaseChangelogEntry(
             version = "v2.15.4.1",
             buildNumber = 21,
             date = "2026-12-04",
-            badge = "CURRENT",
+            badge = "RELEASED",
             highlights = listOf(
                 "KSP 2.3.6 CI Fix: Upgraded com.google.devtools.ksp (2.3.5 -> 2.3.6) and enabled -Djava.awt.headless=true to resolve headless AWT ApplicationManager NullPointerException during CI KSP tasks.",
                 "NativeLogFileManager Rotation & Flush Fix (:engine-core): Eliminated the background worker vs flushNowForExport() race and enforced line-boundary rotation inside writeLock so batched log bursts rotate deterministically.",

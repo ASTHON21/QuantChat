@@ -746,6 +746,7 @@ class Phase8_CAutomatedDiagnosticsIntegrationTest {
             val repo = HuggingFaceModelRepository(appContext).apply {
                 diagnosticController = controller
             }
+            assertTrue("Expected online Wi-Fi state before loopback download", repo.isNetworkConnected())
             repo.modelsDirectory.listFiles()?.forEach { it.delete() }
 
             // 1. Loopback download interruption + HTTP 206 resume + SHA-256 verification
@@ -768,7 +769,7 @@ class Phase8_CAutomatedDiagnosticsIntegrationTest {
             } catch (_: Exception) {
                 interrupted = true
             }
-            assertTrue(interrupted)
+            assertTrue("Expected initial partial stream to fail on premature EOF (requests=${requestCounter.get()})", interrupted)
 
             var verifiedCompleted = false
             repo.streamDownloadFile(
@@ -784,7 +785,7 @@ class Phase8_CAutomatedDiagnosticsIntegrationTest {
                     verifiedCompleted = true
                 }
             }
-            assertTrue(verifiedCompleted)
+            assertTrue("Expected resumed download to complete with verified SHA-256", verifiedCompleted)
 
             // 2. Wrong SHA-256 -> immediate model_verification_failed
             val badShaUrl = "http://127.0.0.1:${server.localPort}/bad-sha/bad.gguf"
@@ -802,17 +803,17 @@ class Phase8_CAutomatedDiagnosticsIntegrationTest {
             } catch (_: Exception) {
                 badShaThrew = true
             }
-            assertTrue(badShaThrew)
+            assertTrue("Expected SHA-256 mismatch download to throw", badShaThrew)
 
             val immediateVerifyFail = storage.queryEvents(
                 DiagnosticEventQuery(module = DiagnosticSubsystem.MODEL_MANAGER, eventType = "model_verification_failed")
             )
-            assertEquals(1, immediateVerifyFail.size)
+            assertEquals("Expected immediate model_verification_failed count == 1", 1, immediateVerifyFail.size)
 
             // 3. SAF import & invalid extension error
             val sampleFile = writeValidGgufFile(File(tempRoot, "saf_import.gguf"), 256)
             val imported = repo.importLocalGgufUri(Uri.fromFile(sampleFile))
-            assertTrue(imported.diskFileName.endsWith(".gguf"))
+            assertTrue("Expected imported SAF file to end with .gguf, got ${imported.diskFileName}", imported.diskFileName.endsWith(".gguf"))
 
             val badTxt = File(tempRoot, "not_a_model.txt").apply { writeText("hello") }
             var badFailed = false
@@ -821,7 +822,7 @@ class Phase8_CAutomatedDiagnosticsIntegrationTest {
             } catch (_: Exception) {
                 badFailed = true
             }
-            assertTrue(badFailed)
+            assertTrue("Expected corrupt non-GGUF SAF import to throw", badFailed)
 
             // 4. Delete guard on active mmap lease
             val importedDisk = repo.resolveLocalFile(imported.diskFileName)!!
@@ -832,12 +833,14 @@ class Phase8_CAutomatedDiagnosticsIntegrationTest {
                 useMmap = true
             )
             val blockedDelete = ModelFileLifecycleManager.deleteSafely(importedDisk)
-            assertTrue(blockedDelete is SafeDeleteOutcome.BlockedActiveMapping)
+            assertTrue("Expected deleteSafely to be blocked while mmap lease is active, got $blockedDelete", blockedDelete is SafeDeleteOutcome.BlockedActiveMapping)
             MmapLifecycleRegistry.releaseMapping(lease)
 
             // 5. Offline Hub call with secret token -> must NOT leak token
             val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
             shadowOf(cm).setActiveNetworkInfo(null)
+            shadowOf(cm).setDefaultNetworkActive(false)
+            assertFalse("Expected offline connectivity before Hub search", repo.isNetworkConnected())
             val secretToken = "hf_SUPER_SECRET_TOKEN_XYZ_12345"
             var searchThrew = false
             try {
@@ -845,7 +848,7 @@ class Phase8_CAutomatedDiagnosticsIntegrationTest {
             } catch (_: Exception) {
                 searchThrew = true
             }
-            assertTrue(searchThrew)
+            assertTrue("Expected offline searchGgufModels to throw", searchThrew)
 
             // 6. StorageMaintenanceRunner sweep
             val chatRepo = ChatRepository(AppChatDatabase.getInstance(appContext).chatDao())
@@ -856,16 +859,17 @@ class Phase8_CAutomatedDiagnosticsIntegrationTest {
                 checkUpdatesOnline = false,
                 diagnosticController = controller
             )
-            assertTrue(sweepReport.verifiedGgufCount >= 1)
+            assertTrue("Expected >= 1 verified GGUF file in sweep, got ${sweepReport.verifiedGgufCount}", sweepReport.verifiedGgufCount >= 1)
 
             controller.flushPendingPersistence()
             val allEvents = storage.queryEvents(DiagnosticEventQuery(limit = 150))
-            assertTrue(allEvents.any { it.eventType == "download_resumed" && it.diagnosticDetails["range_mode"] == "206_append" })
-            assertTrue(allEvents.any { it.eventType == "model_sha256_verified" })
-            assertTrue(allEvents.any { it.eventType == "model_imported_saf" })
-            assertTrue(allEvents.any { it.eventType == "model_import_failed" })
-            assertTrue(allEvents.any { it.eventType == "hub_search_failed" })
-            assertTrue(allEvents.any { it.eventType == "model_update_check_completed" })
+            val eventSummary = allEvents.joinToString { "${it.eventType}:${it.diagnosticDetails}" }
+            assertTrue("Missing download_resumed(206_append) in [$eventSummary]", allEvents.any { it.eventType == "download_resumed" && it.diagnosticDetails["range_mode"] == "206_append" })
+            assertTrue("Missing model_sha256_verified in [$eventSummary]", allEvents.any { it.eventType == "model_sha256_verified" })
+            assertTrue("Missing model_imported_saf in [$eventSummary]", allEvents.any { it.eventType == "model_imported_saf" })
+            assertTrue("Missing model_import_failed in [$eventSummary]", allEvents.any { it.eventType == "model_import_failed" })
+            assertTrue("Missing hub_search_failed in [$eventSummary]", allEvents.any { it.eventType == "hub_search_failed" })
+            assertTrue("Missing model_update_check_completed in [$eventSummary]", allEvents.any { it.eventType == "model_update_check_completed" })
 
             allEvents.forEach { evt ->
                 val serialized = evt.diagnosticDetails.entries.joinToString { "${it.key}=${it.value}" }
